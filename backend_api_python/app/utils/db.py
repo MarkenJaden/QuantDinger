@@ -438,6 +438,10 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261122_strategy_history_read_indexes.sql",
             )
             _apply_migration_component(
+                conn, logger, name="instrument-board-lots-20261126",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261126_instrument_board_lots.sql",
+            )
+            _apply_migration_component(
                 conn,
                 logger,
                 name="market-symbols-master",
@@ -455,6 +459,10 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 path=templates_sql,
                 baseline_table="qd_script_templates",
                 baseline_min_rows=1,
+            )
+            _apply_migration_component(
+                conn, logger, name="catalog-names-20261203",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261203_catalog_names.sql",
             )
         logger.info("Database bootstrap components are current")
         _migration_progress("all components complete")

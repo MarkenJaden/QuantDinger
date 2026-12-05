@@ -1485,6 +1485,8 @@ CREATE TABLE IF NOT EXISTS qd_market_assets (
     market VARCHAR(50) NOT NULL,
     symbol VARCHAR(50) NOT NULL,
     name VARCHAR(255) NOT NULL DEFAULT '',
+    name_zh TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL DEFAULT '',
     asset_class VARCHAR(32) NOT NULL DEFAULT '',
     product_type VARCHAR(32) NOT NULL DEFAULT '',
     underlying_market VARCHAR(32) NOT NULL DEFAULT '',
@@ -1726,6 +1728,19 @@ VALUES
   ('hk_tech30', 'Hang Seng TECH 30', 'universe.catalog.hkTech30', 'HKStock', 'index', 'public_snapshot', 'HSTECH', TRUE, 'data_required'),
   ('hk_china_enterprises50', 'Hang Seng China Enterprises 50', 'universe.catalog.hkChinaEnterprises50', 'HKStock', 'index', 'public_snapshot', 'HSCEI', TRUE, 'data_required'),
   ('hk_stock_connect', 'Hong Kong Stock Connect', 'universe.catalog.hkStockConnect', 'HKStock', 'market', 'public_snapshot', 'HK_STOCK_CONNECT', TRUE, 'data_required')
+ON CONFLICT DO NOTHING;
+
+INSERT INTO qd_universes
+  (code, name, name_i18n_key, market, universe_type, source, source_ref, is_system, status)
+VALUES
+  ('crypto_btc_eth', 'Bitcoin & Ethereum', 'universe.catalog.cryptoBtcEth', 'Crypto', 'manual', 'public_snapshot', 'BTC_ETH', TRUE, 'data_required'),
+  ('crypto_market_cap20', 'Crypto Market Cap Selection 20', 'universe.catalog.cryptoMarketCap20', 'Crypto', 'market_cap', 'public_snapshot', 'COINGECKO_CAP20', TRUE, 'data_required'),
+  ('crypto_market_cap50', 'Crypto Market Cap Selection 50', 'universe.catalog.cryptoMarketCap50', 'Crypto', 'market_cap', 'public_snapshot', 'COINGECKO_CAP50', TRUE, 'data_required'),
+  ('crypto_top100_volume30', 'Crypto Top 100 - Volume Selection 30', 'universe.catalog.cryptoTop100Volume30', 'Crypto', 'market', 'public_snapshot', 'COINGECKO_TOP100_VOLUME30', TRUE, 'data_required'),
+  ('hk_hsi_finance', 'Hang Seng Index - Finance', 'universe.catalog.hkHsiFinance', 'HKStock', 'industry', 'public_snapshot', 'HSI_FINANCE', TRUE, 'data_required'),
+  ('hk_hsi_utilities', 'Hang Seng Index - Utilities', 'universe.catalog.hkHsiUtilities', 'HKStock', 'industry', 'public_snapshot', 'HSI_UTILITIES', TRUE, 'data_required'),
+  ('hk_hsi_properties', 'Hang Seng Index - Properties', 'universe.catalog.hkHsiProperties', 'HKStock', 'industry', 'public_snapshot', 'HSI_PROPERTIES', TRUE, 'data_required'),
+  ('hk_hsi_commerce_industry', 'Hang Seng Index - Commerce & Industry', 'universe.catalog.hkHsiCommerceIndustry', 'HKStock', 'industry', 'public_snapshot', 'HSI_COMMERCE_INDUSTRY', TRUE, 'data_required')
 ON CONFLICT DO NOTHING;
 
 INSERT INTO qd_universes
@@ -2186,6 +2201,9 @@ CREATE TABLE IF NOT EXISTS qd_market_symbols (
 );
 
 CREATE INDEX IF NOT EXISTS idx_market_symbols_market ON qd_market_symbols(market);
+ALTER TABLE qd_market_symbols ADD COLUMN IF NOT EXISTS board_lot INTEGER CHECK (board_lot > 0);
+ALTER TABLE qd_market_symbols ADD COLUMN IF NOT EXISTS rules_as_of DATE;
+ALTER TABLE qd_market_symbols ADD COLUMN IF NOT EXISTS rules_source TEXT;
 CREATE INDEX IF NOT EXISTS idx_market_symbols_is_hot ON qd_market_symbols(market, is_hot);
 CREATE INDEX IF NOT EXISTS idx_market_symbols_market_upper_symbol
   ON qd_market_symbols(market, UPPER(symbol));
@@ -3492,6 +3510,7 @@ CREATE TRIGGER trg_cleanup_deleted_strategy
 BEFORE DELETE ON qd_strategies_trading
 FOR EACH ROW EXECUTE FUNCTION qd_cleanup_deleted_strategy();
 
+<<<<<<< ours
 -- Fix falsely classified Binance spot equity products (e.g. BNB, ARB)
 UPDATE qd_market_symbols
    SET product_type = 'crypto',
@@ -3508,3 +3527,11 @@ UPDATE qd_market_symbols
    AND symbol NOT LIKE 'MSTRB%'
    AND symbol NOT LIKE 'NVDAB%';
 
+=======
+CREATE TABLE IF NOT EXISTS qd_advertisement_config (
+    id SMALLINT PRIMARY KEY CHECK (id = 1),
+    items JSONB NOT NULL DEFAULT '[]'::jsonb,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+>>>>>>> theirs

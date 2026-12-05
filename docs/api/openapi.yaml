@@ -564,6 +564,17 @@ components:
           type: number
           default: 0.0
           minimum: 0.0
+        trailing_stop_pct:
+          type: number
+          default: 0.0
+          minimum: 0.0
+          maximum: 1.0
+          exclusiveMaximum: true
+          description: 'Decimal trailing ratio: 0.02 means 2%.'
+        trailing_activation_pct:
+          type: number
+          default: 0.0
+          minimum: 0.0
         source:
           type: string
           default: manual
@@ -788,6 +799,8 @@ tags:
   description: Interactive Brokers adapter (Internal)
 - name: Alpaca
   description: Alpaca adapter (Internal)
+- name: Forthright
+  description: Forthright adapter (Internal)
 servers:
 - url: http://localhost:5000
   description: Backend direct (python run.py)
@@ -2777,9 +2790,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       summary: Search the logical asset catalog used by user watchlists.
+      description: 'Matches codes, source names and active aliases, including Simplified
+        and
+
+        Traditional Chinese variants. Results retain their catalog asset_id.
+
+        The name field follows X-App-Lang (or language / Accept-Language), using
+
+        a stored translation when available; name_original retains the source name.'
       tags:
       - Market
       operationId: getApiMarketAssetsSearch
+      x-visibility: public
+  /api/market/futures/products:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Market
+      operationId: getApiMarketFuturesProducts
+      summary: Get Api Market Futures Products
       x-visibility: public
   /api/market/assets/capabilities:
     get:
@@ -2817,6 +2858,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       summary: Get watchlist for the current user.
+      description: 'Names use the same request-language preference as asset search,
+        with the
+
+        source value in name_original. Saved user_id / asset_id associations are unchanged.'
       tags:
       - Market
       operationId: getApiMarketWatchlistGet
@@ -5369,6 +5414,17 @@ paths:
       summary: Get trade records for the current user's strategy.
       tags:
       - Strategy
+      parameters:
+      - in: query
+        name: group_by
+        schema:
+          type: string
+          enum:
+          - order
+        description: Optional order grouping before pagination. Non-grid fills with
+          a verified order identity are summarized with fill_count and children containing
+          the original executions. Omit for the existing per-fill response. Cost summaries
+          always use the original ledger.
       operationId: getApiStrategiesTrades
       x-visibility: internal
   /api/strategies/equityCurve:
@@ -6375,6 +6431,113 @@ paths:
       - Settings
       operationId: getApiSettingsBrandConfig
       x-visibility: internal
+  /api/settings/advertisements:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '401':
+          description: Authentication required
+        '403':
+          description: Administrator role required
+      tags:
+      - Settings
+      operationId: getApiSettingsAdvertisements
+      summary: Read advertisement configuration (administrators only)
+      x-visibility: internal
+      security:
+      - HumanJWT: []
+    put:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '401':
+          description: Authentication required
+        '403':
+          description: Administrator role required
+        '409':
+          description: Revision conflict; reload before saving
+      tags:
+      - Settings
+      operationId: putApiSettingsAdvertisements
+      summary: Replace advertisements using optimistic revision checking
+      x-visibility: internal
+      security:
+      - HumanJWT: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - items
+              - revision
+              properties:
+                revision:
+                  type: integer
+                  minimum: 0
+                items:
+                  type: array
+                  maxItems: 40
+                  items:
+                    type: object
+                    required:
+                    - id
+                    - name
+                    - image_url
+                    - target_url
+                    - position
+                    - sort_order
+                    - enabled
+                    properties:
+                      id:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 80
+                      image_url:
+                        type: string
+                        format: uri
+                        maxLength: 2048
+                      target_url:
+                        type: string
+                        format: uri
+                        maxLength: 2048
+                      position:
+                        type: string
+                        enum:
+                        - sidebar
+                        - accounts
+                      sort_order:
+                        type: integer
+                        minimum: 0
+                        maximum: 9999
+                      enabled:
+                        type: boolean
   /api/settings/values:
     get:
       responses:
@@ -6430,10 +6593,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
-      summary: Start a non-blocking full sync for the supported crypto venues.
+      summary: Start a non-blocking sync of venue products and instrument specifications.
       tags:
       - Settings
       operationId: postApiSettingsMarketCatalogSync
+      x-visibility: internal
+  /api/settings/instrument-catalog:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Get instrument specifications.
+      description: 'Matches codes, source names and active aliases across Simplified
+        and
+
+        Traditional Chinese. Display names follow X-App-Lang (or language /
+
+        Accept-Language); name_original retains the catalog source name.
+
+        Board lots and other trading specifications remain source-defined.'
+      tags:
+      - Settings
+      operationId: getApiSettingsInstrumentCatalog
       x-visibility: internal
   /api/settings/save:
     post:
@@ -7020,6 +7211,26 @@ paths:
       - IBKR
       operationId: getApiIbkrOrders
       x-visibility: internal
+  /api/ibkr/fills:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Read actual executions; open orders are never transaction history.
+      tags:
+      - IBKR
+      operationId: getApiIbkrFills
+      x-visibility: internal
   /api/ibkr/order:
     post:
       responses:
@@ -7509,6 +7720,66 @@ paths:
       schema:
         type: string
         minLength: 1
+  /api/forthright/authorization:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightAuthorization
+      summary: Get Api Forthright Authorization
+      x-visibility: internal
+  /api/forthright/unlock:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: postApiForthrightUnlock
+      summary: Post Api Forthright Unlock
+      x-visibility: internal
+  /api/forthright/contracts:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightContracts
+      summary: Get Api Forthright Contracts
+      x-visibility: internal
   /api/{broker}/account:
     get:
       responses:
@@ -7641,6 +7912,39 @@ paths:
       schema:
         type: string
         minLength: 1
+  /api/{broker}/instrument-rules:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Account
+      operationId: getApiBrokerInstrumentRules
+      summary: Get Api Broker Instrument Rules
+      parameters:
+      - name: broker
+        in: path
+        required: true
+        schema:
+          type: string
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: broker
+      required: true
+      schema:
+        type: string
+        minLength: 1
   /api/{broker}/order:
     post:
       responses:
@@ -7718,6 +8022,26 @@ paths:
       schema:
         type: string
         minLength: 1
+  /api/forthright/close-position:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: postApiForthrightClosePosition
+      summary: Post Api Forthright Close Position
+      x-visibility: internal
   /api/global-market/overview:
     get:
       responses:

@@ -27,6 +27,15 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+class EquitySymbolSnapshot(list):
+    """A complete official directory, eligible for scoped retirement on sync."""
+
+    def __init__(self, rows, market, exchanges):
+        super().__init__(rows)
+        self.market = market
+        self.exchanges = tuple(exchanges)
+
+
 @dataclass(frozen=True)
 class SymbolMasterRow:
     market: str
@@ -43,6 +52,9 @@ class SymbolMasterRow:
     underlying_market: str = ""
     underlying_symbol: str = ""
     product_meta: Optional[Dict[str, object]] = None
+    board_lot: Optional[int] = None
+    rules_as_of: Optional[str] = None
+    rules_source: Optional[str] = None
 
 
 STATIC_MARKET_ROWS = [
@@ -203,26 +215,13 @@ def fetch_hk_stock_symbols() -> List[SymbolMasterRow]:
 
 
 def fetch_hk_stock_symbols_hkex() -> List[SymbolMasterRow]:
-    import pandas as pd
-
-    resp = requests.get(
-        "https://www.hkex.com.hk/eng/services/trading/securities/securitieslists/ListOfSecurities.xlsx",
-        timeout=25,
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    resp.raise_for_status()
-    df = pd.read_excel(io.BytesIO(resp.content), sheet_name=0, header=2)
-    rows = []
-    for item in _df_records(df):
-        raw_symbol = item.get("Stock Code")
-        name = _clean_text(item.get("Name of Securities"))
-        category = _clean_text(item.get("Category"))
-        currency = _clean_text(item.get("Trading Currency")) or "HKD"
-        symbol = re.sub(r"[^0-9]", "", _clean_text(raw_symbol)).zfill(5)
-        if symbol and name and category in {"Equity", "Exchange Traded Products"}:
-            asset_class = "etf" if category == "Exchange Traded Products" else "equity"
-            rows.append(SymbolMasterRow("HKStock", symbol, name, "HKEX", currency, asset_class=asset_class))
-    return _unique_rows(rows)
+    from app.services.market.hk_board_lots import _download, SOURCE
+    data = _download()
+    rows = [SymbolMasterRow("HKStock", row["symbol"], row["name"], "HKEX", row["currency"],
+                            asset_class=row["asset_class"], board_lot=row["board_lot"],
+                            rules_as_of=data["as_of"], rules_source=SOURCE)
+            for row in data["records"]]
+    return EquitySymbolSnapshot(rows, "HKStock", ("HKEX",))
 
 
 def fetch_hk_stock_symbols_akshare() -> List[SymbolMasterRow]:
@@ -243,8 +242,18 @@ def _fetch_nasdaq_trader_file(url: str) -> List[Dict[str, str]]:
     resp = requests.get(url, timeout=20)
     resp.raise_for_status()
     text = resp.text
-    lines = [line for line in text.splitlines() if line and not line.startswith("File Creation Time")]
-    return list(csv.DictReader(io.StringIO("\n".join(lines)), delimiter="|"))
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or not lines[-1].startswith("File Creation Time"):
+        raise ValueError("Incomplete Nasdaq symbol directory")
+    reader = csv.DictReader(io.StringIO("\n".join(lines[:-1])), delimiter="|")
+    required = {"Security Name", "Test Issue", "ETF"}
+    required.update({"Symbol"} if url.endswith("/nasdaqlisted.txt") else {"ACT Symbol", "Exchange"})
+    if not required.issubset(reader.fieldnames or []):
+        raise ValueError("Invalid Nasdaq symbol directory header")
+    rows = list(reader)
+    if not rows or any(None in row or any(not str(row.get(key) or "").strip() for key in required) for row in rows):
+        raise ValueError("Empty or truncated Nasdaq symbol directory")
+    return rows
 
 
 def fetch_us_stock_symbols() -> List[SymbolMasterRow]:
@@ -270,18 +279,29 @@ def fetch_us_stock_symbols() -> List[SymbolMasterRow]:
             )
 
     other_rows = _fetch_nasdaq_trader_file("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
+    if not nasdaq_rows or not other_rows:
+        raise ValueError("Both US symbol directories must be available")
     exchange_map = {
         "A": "NYSE American",
         "N": "NYSE",
         "P": "NYSE Arca",
         "Z": "Cboe BZX",
         "V": "IEX",
+        "F": "Texas Stock Exchange",
+        "M": "NYSE Texas",
     }
     for item in other_rows:
         symbol = _clean_symbol(item.get("ACT Symbol"))
         name = _clean_text(item.get("Security Name"))
-        exchange = exchange_map.get(_clean_symbol(item.get("Exchange")), _clean_symbol(item.get("Exchange")))
         test_issue = _clean_symbol(item.get("Test Issue"))
+        if test_issue == "Y":
+            continue
+        exchange_code = _clean_symbol(item.get("Exchange"))
+        exchange = exchange_map.get(exchange_code)
+        if exchange is None:
+            raise ValueError(
+                f"Unknown exchange in Nasdaq symbol directory: code={exchange_code[:16]!r}, symbol={symbol[:32]!r}"
+            )
         etf = _clean_symbol(item.get("ETF"))
         if symbol and name and test_issue != "Y":
             rows.append(
@@ -295,7 +315,8 @@ def fetch_us_stock_symbols() -> List[SymbolMasterRow]:
                 )
             )
 
-    return _unique_rows(rows)
+    # Older imports stored these formerly unmapped codes as exchange names.
+    return EquitySymbolSnapshot(_unique_rows(rows), "USStock", ("NASDAQ", *exchange_map.values(), "F", "M"))
 
 
 def fetch_crypto_symbols_with_diagnostics():
@@ -846,7 +867,8 @@ def fetch_forex_symbols() -> List[SymbolMasterRow]:
 
 def fetch_futures_symbols() -> List[SymbolMasterRow]:
     """Return supported traditional futures symbols."""
-    return _unique_rows(_static_rows("Futures"))
+    from app.services.market.dated_futures import contract_catalog_rows, preset_contracts
+    return _unique_rows(_static_rows("Futures") + contract_catalog_rows(preset_contracts()))
 
 
 def fetch_moex_symbols() -> List[SymbolMasterRow]:
@@ -884,12 +906,38 @@ FETCHERS = {
 }
 
 
+def _retire_equity_snapshot(cur, rows):
+    if not isinstance(rows, EquitySymbolSnapshot):
+        return
+    if rows.market not in {"HKStock", "USStock"} or not rows.exchanges or any(
+        not row.symbol or not row.name or row.market != rows.market or row.exchange not in rows.exchanges
+        or row.market_type != "spot" or row.instrument_id for row in rows
+    ):
+        raise ValueError("Invalid equity snapshot scope")
+    # Serialize replacement of a market directory across API and scheduled syncs.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"symbol-master:{rows.market}",))
+    placeholders = ",".join("?" for _ in rows.exchanges)
+    clause = f"market = ? AND exchange IN ({placeholders}) AND market_type = 'spot' AND instrument_id = ''"
+    params = (rows.market, *rows.exchanges)
+    cur.execute(f"SELECT COUNT(*) AS total FROM qd_market_symbols WHERE {clause} AND is_active = 1", params)
+    previous_count = int(cur.fetchone()["total"])
+    incoming_count = len({(row.symbol, row.exchange) for row in rows})
+    if incoming_count < previous_count * 0.8:
+        raise ValueError("Equity directory shrank by more than 20%; preserving existing catalog")
+    # Upserts reactivate returned identities in the same transaction. Historical
+    # records, pools, positions and trades are never deleted by catalog sync.
+    cur.execute(f"UPDATE qd_market_symbols SET is_active = 0 WHERE {clause}", params)
+
+
 def upsert_symbol_master(rows: Sequence[SymbolMasterRow]) -> int:
     """Upsert rows while preserving curated hot flags and sort order."""
     if not rows:
+        if isinstance(rows, EquitySymbolSnapshot):
+            raise ValueError("Empty equity directory; preserving existing catalog")
         return 0
     with get_db_connection() as db:
         cur = db.cursor()
+        _retire_equity_snapshot(cur, rows)
         count = 0
         crypto_contexts = {(row.exchange, row.market_type) for row in rows if row.market == "Crypto" and row.exchange}
         for exchange_id, market_type in crypto_contexts:
@@ -904,8 +952,8 @@ def upsert_symbol_master(rows: Sequence[SymbolMasterRow]) -> int:
                 INSERT INTO qd_market_symbols
                     (market, symbol, name, exchange, currency, market_type, instrument_id, settle_currency,
                      asset_class, product_type, api_family, underlying_market, underlying_symbol, product_meta,
-                     metadata_updated_at, is_active, is_hot, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, NOW(), 1, 0, 0)
+                     metadata_updated_at, is_active, is_hot, sort_order, board_lot, rules_as_of, rules_source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, NOW(), 1, 0, 0, ?, ?, ?)
                 ON CONFLICT (market, symbol, exchange, market_type, instrument_id) DO UPDATE
                   SET name = EXCLUDED.name,
                       exchange = COALESCE(NULLIF(EXCLUDED.exchange, ''), qd_market_symbols.exchange),
@@ -917,6 +965,9 @@ def upsert_symbol_master(rows: Sequence[SymbolMasterRow]) -> int:
                       underlying_market = EXCLUDED.underlying_market,
                       underlying_symbol = EXCLUDED.underlying_symbol,
                       product_meta = EXCLUDED.product_meta,
+                      board_lot = COALESCE(EXCLUDED.board_lot, qd_market_symbols.board_lot),
+                      rules_as_of = COALESCE(EXCLUDED.rules_as_of, qd_market_symbols.rules_as_of),
+                      rules_source = COALESCE(EXCLUDED.rules_source, qd_market_symbols.rules_source),
                       metadata_updated_at = NOW(),
                       is_active = 1
                 """,
@@ -935,6 +986,7 @@ def upsert_symbol_master(rows: Sequence[SymbolMasterRow]) -> int:
                     row.underlying_market or "",
                     row.underlying_symbol or "",
                     json.dumps(row.product_meta or {}, ensure_ascii=False),
+                    row.board_lot, row.rules_as_of, row.rules_source,
                 ),
             )
             count += 1
@@ -964,6 +1016,13 @@ def sync_symbol_master(markets: Optional[Sequence[str]] = None) -> Dict[str, Dic
             rows = fetcher()
             written = upsert_symbol_master(rows)
             stats[market] = {"ok": True, "rows": len(rows), "upserted": written}
+            if market == "HKStock":
+                try:
+                    from app.services.market.names import persist_chinese_names
+                    stats[market]["localized_names"] = persist_chinese_names(fetch_hk_stock_symbols_akshare())
+                except Exception as exc:
+                    logger.warning("HK name enrichment unavailable; retaining stored names: %s", exc)
+                    stats[market]["localized_names_error"] = type(exc).__name__
         except Exception as e:
             logger.warning("symbol master sync failed market=%s: %s", market, e)
             stats[market] = {"ok": False, "error": str(e), "rows": 0}

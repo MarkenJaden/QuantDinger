@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 
-EXCHANGE_IDS = ("binance", "okx", "gate", "bybit", "bitget", "htx", "alpaca", "ibkr")
+EXCHANGE_IDS = ("binance", "okx", "gate", "bybit", "bitget", "htx", "alpaca", "ibkr", "tiger", "webull", "forthright")
 
 
 def _has_error_code(text: str, *codes: str) -> bool:
@@ -109,6 +109,7 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
             "connection timed out", "connect timed out", "read timed out", "readtimeout",
             "timeout waiting for response", "connection aborted", "execution status unknown",
             "remote end closed connection", "temporarily unavailable",
+            "brokeraccounts.forthright.serviceunavailable",
         ))
     ):
         return result("transport", retryable=True)
@@ -164,7 +165,7 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
         return result("insufficient_funds")
     if (
         _has_error_code(lower, "-1111", "-4003", "-4004", "-4005", "110017", "110094", "25207", "25208", "110", "140", "434")
-        or re.search(r"step size|minqty|min qty|minsize|min size|min_notional|minnotional|invalid (qty|quantity|size|amount)|bad precision|too many decimals|minimum price variation|order size.*(?:too small|below|minimum)", lower)
+        or re.search(r"belowboardlot|wholeboardlot|step size|minqty|min qty|minsize|min size|min_notional|minnotional|invalid (qty|quantity|size|amount)|bad precision|too many decimals|minimum price variation|order size.*(?:too small|below|minimum)", lower)
     ):
         return result("order_size")
     if (
@@ -215,6 +216,9 @@ def classify_strategy_exchange_log(message: Any) -> dict[str, Any] | None:
         "order rejected because the exchange position snapshot failed:",
         "ibkr order failed (", "ibkr order exception (", "alpaca order failed (",
         "alpaca order exception (",
+        "forthright order failed (", "forthright order exception (",
+        "tiger order failed (", "tiger order exception (",
+        "webull order failed (", "webull order exception (",
     )
     looks_like_exchange_error = lower.startswith(wrappers) or (
         any(exchange_id in lower for exchange_id in EXCHANGE_IDS)
@@ -235,6 +239,23 @@ def classify_strategy_exchange_log(message: Any) -> dict[str, Any] | None:
         "auto_stopped": lower.startswith("auto-stopped ("),
     })
     return classified
+
+
+def exit_retry_rejection_kind(error: Any) -> str:
+    """Recognize recoverable pre-submit failures separately from rejected dust."""
+    raw = str(error or "").strip()
+    # Client creation precedes order submission. Never infer safe resubmission
+    # from a transport failure that occurred while placing the order itself.
+    if raw.startswith("create_client_failed:") and classify_exchange_order_error(raw)["category"] == "transport":
+        return "client_unavailable"
+    if raw == "positionOwnership.noStrategyInventory":
+        return "inventory"
+    if raw in {
+        "brokerAccounts.forthright.belowBoardLot",
+        "brokerAccounts.forthright.wholeBoardLot",
+    }:
+        return "board_lot"
+    return exit_size_rejection_kind(error)
 
 
 def exit_size_rejection_kind(error: Any) -> str:
@@ -261,4 +282,5 @@ __all__ = [
     "classify_strategy_exchange_log",
     "is_exchange_price_band_error",
     "exit_size_rejection_kind",
+    "exit_retry_rejection_kind",
 ]

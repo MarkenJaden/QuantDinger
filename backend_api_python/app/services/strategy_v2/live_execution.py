@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from app.services.pending_orders.error_classification import exit_size_rejection_kind
+from app.services.pending_orders.error_classification import exit_retry_rejection_kind
 from app.services.strategy_runtime.order_intents import OrderIntentService
 from app.services.strategy_runtime.signals import StrategySignal
 from app.utils.db import get_db_connection
@@ -45,6 +45,7 @@ class LiveOrderRequest:
     exchange_id: str = ""
     credential_id: int = 0
     rebalance_group_id: str = ""
+    market_category: str = ""
 
 
 class StrategyV2OrderGateway:
@@ -216,6 +217,7 @@ class StrategyV2OrderGateway:
             price_hint=request.reference_price,
             reason=request.reason,
             source="strategy_v2",
+            metadata={"market_category": request.market_category},
             rebalance_group_id=request.rebalance_group_id,
         )
         intent = service.create_intent(
@@ -361,7 +363,7 @@ class StrategyV2OrderGateway:
         return pending_id or self._pending_id(key)
 
     def _exit_size_retry_deferred(self, request: LiveOrderRequest) -> bool:
-        """Skip an unchanged rejected exit; elapsed time never retries a tail."""
+        """Suppress rejected tails and pace recoverable pre-submit exit failures."""
         if (request.execution_mode != "live"
                 or not request.action.startswith(("close_", "reduce_"))
                 or not math.isfinite(request.quantity) or request.quantity <= 0):
@@ -371,7 +373,8 @@ class StrategyV2OrderGateway:
             cur = db.cursor()
             cur.execute(
                 """
-                SELECT status, signal_type, amount, filled, last_error, payload_json
+                SELECT status, signal_type, amount, filled, last_error, payload_json,
+                       EXTRACT(EPOCH FROM (NOW() - updated_at)) AS failure_age_seconds
                 FROM pending_orders
                 WHERE user_id = %s AND strategy_id = %s AND symbol = %s AND market_type = %s
                   AND execution_mode = 'live' AND signal_type IN (%s, %s, %s, %s)
@@ -386,16 +389,28 @@ class StrategyV2OrderGateway:
             cur.close()
         if row.get("status") != "failed" or not str(row.get("signal_type") or "").startswith(("close_", "reduce_")):
             return False
-        if not exit_size_rejection_kind(row.get("last_error")):
+        kind = exit_retry_rejection_kind(row.get("last_error"))
+        if not kind:
             return False
         try:
+            if float(row.get("filled") or 0) != 0:
+                return False
+            if kind == "client_unavailable":
+                # A new quantity or runtime does not restore broker connectivity.
+                return float(row.get("failure_age_seconds") or 0) < 60
             payload = row.get("payload_json")
             if isinstance(payload, str):
                 payload = json.loads(payload)
-            if not isinstance(payload, dict) or float(row.get("filled") or 0) != 0:
+            if not isinstance(payload, dict):
                 return False
             quantity = float(payload.get("amount", row.get("amount")) or 0)
-            return math.isclose(quantity, request.quantity, rel_tol=1e-9, abs_tol=0)
+            if not math.isclose(quantity, request.quantity, rel_tol=1e-9, abs_tol=0):
+                return False
+            # These errors can reflect a cap of the original requested amount,
+            # not dust. Allow fresh ownership checks without a poll-rate storm.
+            if kind in {"board_lot", "inventory"}:
+                return float(row.get("failure_age_seconds") or 0) < 60
+            return True
         except (TypeError, ValueError, OverflowError):
             return False
 
@@ -438,6 +453,22 @@ class StrategyV2OrderGateway:
 
     @staticmethod
     def _validate(request: LiveOrderRequest) -> LiveOrderRequest:
+        numbers = (
+            request.quantity, request.reference_price, request.leverage,
+            request.limit_price, request.maker_wait_sec, request.maker_offset_bps,
+        )
+        try:
+            valid_numbers = all(not isinstance(value, bool) and math.isfinite(value) for value in numbers)
+        except (TypeError, ValueError, OverflowError):
+            valid_numbers = False
+        if not valid_numbers:
+            raise ValueError("strategyV2.invalidOrderSize")
+        if request.leverage <= 0 or request.limit_price < 0 or request.maker_wait_sec < 0:
+            raise ValueError("strategyV2.invalidOrderSize")
+        for price in (request.reference_price, request.limit_price):
+            notional = request.quantity * price
+            if not math.isfinite(notional) or (request.quantity > 0 and price > 0 and notional == 0):
+                raise ValueError("strategyV2.invalidOrderSize")
         if request.strategy_id <= 0 or request.user_id <= 0:
             raise ValueError("strategyV2.invalidRuntimeIdentity")
         if request.strategy_run_id <= 0:
@@ -460,12 +491,12 @@ class StrategyV2OrderGateway:
             raise ValueError("strategyV2.invalidOrderSize")
         if request.execution_mode not in {"signal", "live"}:
             raise ValueError("strategyV2.invalidExecutionMode")
-        if request.market_type == "spot" and "short" in request.action:
+        if request.market_type == "spot" and request.market_category != "Futures" and "short" in request.action:
             raise ValueError("strategyV2.spotShortUnsupported")
         if request.order_type not in {"market", "limit"}:
             raise ValueError("strategyV2.orderTypeUnsupported")
         if request.execution_algo not in {"market", "limit", "maker_then_market"}:
             raise ValueError("strategyV2.executionAlgoUnsupported")
-        if request.execution_algo == "limit" and request.limit_price <= 0:
+        if (request.execution_algo == "limit" or request.order_type == "limit") and request.limit_price <= 0:
             raise ValueError("strategyV2.limitPriceRequired")
         return request
