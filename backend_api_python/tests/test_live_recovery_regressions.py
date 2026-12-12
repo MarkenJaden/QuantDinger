@@ -101,7 +101,12 @@ def _worker(monkeypatch):
     )
     monkeypatch.setattr("app.services.strategy.StrategyService", lambda: service)
     executor = SimpleNamespace(running_strategies={}, start_strategy=Mock(return_value=True), wait_strategy_running=Mock(return_value=(True, "")))
-    repository = SimpleNamespace(acquire_strategy_lease=Mock(side_effect=[None, 1]), release_strategy_lease=Mock(), has_pending_stop=Mock(return_value=False))
+    repository = SimpleNamespace(
+        acquire_strategy_lease=Mock(side_effect=[None, 1]),
+        release_strategy_lease=Mock(),
+        has_pending_stop=Mock(return_value=False),
+        runtime_request=Mock(return_value={"retry_after_seconds": 0, "startup_retry_at": 0}),
+    )
     return TradingWorker(executor, repository), service
 
 
@@ -206,17 +211,20 @@ def test_live_rules_preserve_exact_steps_after_float_ledger_arithmetic():
     assert rules.normalize_price(99.99999999999999) == pytest.approx(100)
 
 
-def test_grid_precision_rejection_does_not_count_towards_runtime_stop(monkeypatch):
+@pytest.mark.parametrize("purpose", ["long_exit", "short_exit"])
+def test_grid_precision_rejection_does_not_count_towards_runtime_stop(monkeypatch, purpose):
     from app.services.grid.engine import GridEngine
     engine = GridEngine.__new__(GridEngine)
     engine._stop_requested = False
     engine._consecutive_order_errors = 4
+    engine._order_errors_by_purpose = {purpose: 4}
     engine.strategy_id = 7
     log = Mock()
     monkeypatch.setattr("app.services.grid.engine.append_strategy_log", log)
-    engine._record_order_error("exit", RuntimeError("Invalid quantity (below step/minQty)"))
+    engine._record_order_error(purpose, RuntimeError("Invalid quantity (below step/minQty)"))
     assert not engine._stop_requested
-    assert engine._consecutive_order_errors == 0
+    assert engine._consecutive_order_errors == 4
+    assert engine._order_errors_by_purpose == {purpose: 4}
     assert log.call_args.args[1] == "warning"
 
 

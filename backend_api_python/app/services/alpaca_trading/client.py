@@ -7,6 +7,7 @@ Supports US stocks, ETFs, and crypto on both paper and live accounts.
 
 import time
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 import re
@@ -17,6 +18,7 @@ from uuid import UUID
 import requests
 
 from app.utils.logger import get_logger
+from app.utils.broker_order_validation import order_number
 from app.services.alpaca_trading.symbols import parse_symbol
 
 logger = get_logger(__name__)
@@ -78,11 +80,11 @@ def _alpaca_error_status(message: str) -> Optional[int]:
 
 
 def _normalize_equity_price(value: Any) -> float:
-    price = Decimal(str(value or 0))
+    price = Decimal(str(order_number(value, allow_zero=True)))
     if price <= 0:
         return 0.0
     increment = Decimal("0.01") if price >= Decimal("1") else Decimal("0.0001")
-    return float(price.quantize(increment, rounding=ROUND_HALF_UP))
+    return order_number(price.quantize(increment, rounding=ROUND_HALF_UP))
 
 
 def _format_alpaca_error(err: Exception, *, context: str = "") -> str:
@@ -151,7 +153,7 @@ def _ensure_alpaca():
             from alpaca.trading.client import TradingClient
             from alpaca.trading.requests import (
                 MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
-                TakeProfitRequest, StopLossRequest,
+                TakeProfitRequest, StopLossRequest, GetOrderByIdRequest,
             )
             from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
             from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
@@ -163,6 +165,7 @@ def _ensure_alpaca():
                 "GetOrdersRequest": GetOrdersRequest,
                 "TakeProfitRequest": TakeProfitRequest,
                 "StopLossRequest": StopLossRequest,
+                "GetOrderByIdRequest": GetOrderByIdRequest,
                 "OrderSide": OrderSide,
                 "TimeInForce": TimeInForce,
                 "QueryOrderStatus": QueryOrderStatus,
@@ -220,6 +223,11 @@ class AlpacaClient:
         self._stock_data_client = None
         self._crypto_data_client = None
         self._account_id: Optional[str] = None
+        self._connect_lock = threading.RLock()
+        self._auth_retry_at = 0.0
+        self._auth_failures = 0
+        self._asset_lock = threading.Lock()
+        self._assets = OrderedDict()
 
     @property
     def connected(self) -> bool:
@@ -234,6 +242,20 @@ class AlpacaClient:
         return base_url or f"https://{expected_host}"
 
     def connect(self) -> bool:
+        from app.services.alpaca_trading.prepared import reconciling, ReconciliationDeferred
+
+        with self._connect_lock:
+            if self.connected:
+                return True
+            if reconciling.get() and time.monotonic() < self._auth_retry_at:
+                raise ReconciliationDeferred()
+            connected = self._connect()
+            if connected:
+                self._auth_failures = 0
+                self._auth_retry_at = 0.0
+            return connected
+
+    def _connect(self) -> bool:
         """Initialize Alpaca client and verify credentials by fetching account."""
         try:
             api_key = (self.config.api_key or "").strip()
@@ -265,6 +287,9 @@ class AlpacaClient:
                 secret_key=secret_key,
                 sandbox=data_sandbox,
             )
+            from app.services.alpaca_trading.prepared import prepare_sdk_transport
+            for sdk in (self._trading_client, self._stock_data_client, self._crypto_data_client):
+                prepare_sdk_transport(sdk)
             # Verify by fetching account
             account = self._trading_client.get_account()
             self._account_id = _as_str_id(account.id)
@@ -275,7 +300,19 @@ class AlpacaClient:
             )
             return True
         except Exception as e:
-            logger.error("Alpaca connect failed: %s", _format_alpaca_error(e, context="REST account"))
+            from app.services.alpaca_trading.prepared import reconciling
+
+            message = str(e).lower()
+            if reconciling.get() and (
+                getattr(e, "status_code", None) == 401 or _alpaca_error_status(message) == 401
+                or "unauthorized" in message or "auth failed" in message or "not authenticated" in message
+            ):
+                delay = min(300, 30 * (2 ** min(4, self._auth_failures)))
+                self._auth_retry_at = time.monotonic() + delay
+                self._auth_failures += 1
+                logger.warning("Alpaca reconciliation authentication rejected, retry in %ss", delay)
+            else:
+                logger.error("Alpaca connect failed: %s", _format_alpaca_error(e, context="REST account"))
             self._trading_client = None
             self._account_id = None
             return False
@@ -293,7 +330,57 @@ class AlpacaClient:
             if not self.connect():
                 raise RuntimeError("Not connected to Alpaca")
 
+    def prepare_order(self, symbol, market_type="USStock"):
+        """Warm immutable symbol rules; never cache balances or positions."""
+        self._ensure_connected()
+        sym, asset_class = parse_symbol(symbol, market_hint=_market_hint_from_type(market_type))
+        if asset_class == "us_equity":
+            return self._asset(sym)
+
+    def _asset(self, symbol):
+        with self._asset_lock:
+            entry = self._assets.get(symbol)
+            if entry and time.monotonic() < entry[0]:
+                self._assets.move_to_end(symbol)
+                return entry[1]
+            asset = self._trading_client.get_asset(symbol)
+            self._assets[symbol] = (time.monotonic() + 60, asset)
+            self._assets.move_to_end(symbol)
+            while len(self._assets) > 128:
+                self._assets.popitem(last=False)
+            return asset
+
     # ==================== Order Methods ====================
+
+    @staticmethod
+    def _protection_snapshot(order: Any, take: float, stop: float) -> Dict[str, Any]:
+        expected = int(take > 0) + int(stop > 0)
+        if not expected:
+            return {}
+        legs = list(getattr(order, "legs", None) or [])
+        statuses = [_enum_value(getattr(leg, "status", "")).lower() for leg in legs]
+        confirmed = len(legs) == expected and all(
+            getattr(leg, "id", None) and status in {"new", "accepted", "held", "partially_filled", "filled"}
+            for leg, status in zip(legs, statuses)
+        )
+        rejected = any(status in {"rejected", "canceled", "cancelled", "expired"} for status in statuses)
+        return {
+            "protection_status": "attached" if confirmed else "failed" if rejected else "dispatching",
+            "protection_error": "" if confirmed else "quickTrade.protection.reviewRequired",
+            "protection_orders": [{"id": str(getattr(leg, "id", "") or ""), "status": status}
+                                  for leg, status in zip(legs, statuses)],
+        }
+
+    def _refresh_accepted_order(self, order: Any, *, protection: bool = False) -> Any:
+        try:
+            if protection:
+                options = _ensure_alpaca()["GetOrderByIdRequest"](nested=True)
+                return self._trading_client.get_order_by_id(order.id, filter=options)
+            return self._trading_client.get_order_by_id(order.id)
+        except Exception:
+            # A read failure must not turn a known accepted entry into a retryable failure.
+            logger.warning("Alpaca accepted order status requires reconciliation")
+            return order
 
     @staticmethod
     def _order_commission_snapshot(order: Any) -> Dict[str, Any]:
@@ -348,16 +435,20 @@ class AlpacaClient:
         notional: float = 0.0,
     ) -> OrderResult:
         """Place a market order. market_type: 'USStock' or 'crypto'."""
+        started = time.monotonic()
         try:
+            quantity = order_number(quantity, allow_zero=True)
+            requested_quantity = quantity
+            requested_notional = order_number(notional, allow_zero=True)
+            take_profit_price = order_number(take_profit_price, allow_zero=True)
+            stop_loss_price = order_number(stop_loss_price, allow_zero=True)
+            if (requested_quantity > 0) == (requested_notional > 0):
+                raise ValueError("Provide exactly one of quantity or notional")
             self._ensure_connected()
             modules = _ensure_alpaca()
             sym, asset_class = parse_symbol(symbol, market_hint=_market_hint_from_type(market_type))
-            requested_quantity = float(quantity or 0.0)
-            requested_notional = float(notional or 0.0)
-            if (requested_quantity > 0) == (requested_notional > 0):
-                raise ValueError("Provide exactly one of quantity or notional")
             if asset_class == "us_equity":
-                asset = self._trading_client.get_asset(sym)
+                asset = self._asset(sym)
                 if not bool(getattr(asset, "tradable", False)):
                     raise ValueError("quickTrade.alpacaAssetNotTradable")
                 if requested_notional > 0 and not bool(getattr(asset, "fractionable", False)):
@@ -405,11 +496,16 @@ class AlpacaClient:
             req = modules["MarketOrderRequest"](
                 **request_kwargs,
             )
+            prepared_at = time.monotonic()
             order = self._trading_client.submit_order(order_data=req)
+            acknowledged_at = time.monotonic()
+            logger.info("Alpaca order timing symbol=%s prepare_ms=%.1f ack_ms=%.1f", sym,
+                        (prepared_at - started) * 1000, (acknowledged_at - prepared_at) * 1000)
 
-            # Brief poll for fill status
-            time.sleep(2)
-            order = self._trading_client.get_order_by_id(order.id)
+            # Submission already carries the broker acknowledgement. Fills and
+            # protection legs can arrive later and are reconciled independently.
+            if take_profit_price > 0 or stop_loss_price > 0:
+                order = self._refresh_accepted_order(order, protection=True)
 
             filled_qty = float(order.filled_qty or 0)
             avg_price = float(order.filled_avg_price or 0)
@@ -434,6 +530,7 @@ class AlpacaClient:
                     "submitted_at": str(order.submitted_at),
                     "client_order_id": str(getattr(order, "client_order_id", "") or client_order_id),
                     **self._order_commission_snapshot(order),
+                    **self._protection_snapshot(order, take_profit_price, stop_loss_price),
                 },
             )
         except Exception as e:
@@ -453,7 +550,12 @@ class AlpacaClient:
         client_order_id: str = "",
     ) -> OrderResult:
         """Place a limit order. extended_hours=True for pre/post-market."""
+        started = time.monotonic()
         try:
+            quantity = order_number(quantity)
+            price = order_number(price)
+            take_profit_price = order_number(take_profit_price, allow_zero=True)
+            stop_loss_price = order_number(stop_loss_price, allow_zero=True)
             self._ensure_connected()
             modules = _ensure_alpaca()
             sym, asset_class = parse_symbol(symbol, market_hint=_market_hint_from_type(market_type))
@@ -499,10 +601,13 @@ class AlpacaClient:
                 if stop_loss_price > 0:
                     request_kwargs["stop_loss"] = modules["StopLossRequest"](stop_price=stop_loss_price)
             req = modules["LimitOrderRequest"](**request_kwargs)
+            prepared_at = time.monotonic()
             order = self._trading_client.submit_order(order_data=req)
-            time.sleep(1)
-            order = self._trading_client.get_order_by_id(order.id)
-
+            acknowledged_at = time.monotonic()
+            logger.info("Alpaca limit timing symbol=%s prepare_ms=%.1f ack_ms=%.1f", sym,
+                        (prepared_at - started) * 1000, (acknowledged_at - prepared_at) * 1000)
+            if take_profit_price > 0 or stop_loss_price > 0:
+                order = self._refresh_accepted_order(order, protection=True)
             filled_qty = float(order.filled_qty or 0)
             avg_price = float(order.filled_avg_price or 0)
             status = str(order.status.value) if hasattr(order.status, 'value') else str(order.status)
@@ -522,6 +627,7 @@ class AlpacaClient:
                     "extended_hours": extended_hours,
                     "client_order_id": str(getattr(order, "client_order_id", "") or client_order_id),
                     **self._order_commission_snapshot(order),
+                    **self._protection_snapshot(order, take_profit_price, stop_loss_price),
                 },
             )
         except Exception as e:
@@ -658,7 +764,11 @@ class AlpacaClient:
     ) -> List[Dict[str, Any]]:
         """Return account-owned Alpaca executions, one row per fill activity."""
         requested_limit = max(1, min(int(limit or 100), 500))
-        requested_symbol = str(symbol or "").replace("/", "").replace("-", "").upper()
+        def fill_symbol(value):
+            normalized, asset_class = parse_symbol(str(value or ""))
+            return normalized.replace("/", "") if asset_class == "crypto" else normalized
+
+        requested_symbol = fill_symbol(symbol)
         activities = self.get_account_activities(
             activity_types=["FILL"],
             direction="desc",
@@ -667,7 +777,7 @@ class AlpacaClient:
         )
         output: List[Dict[str, Any]] = []
         for activity in activities:
-            row_symbol = str(activity.get("symbol") or "").replace("/", "").replace("-", "").upper()
+            row_symbol = fill_symbol(activity.get("symbol"))
             if requested_symbol and row_symbol != requested_symbol:
                 continue
             quantity = abs(_num(activity.get("qty") or activity.get("quantity")))
@@ -778,7 +888,7 @@ class AlpacaClient:
             }
         except Exception as e:
             logger.error(f"Alpaca get_account_summary failed: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": "brokerAccounts.snapshotConnectionFailed"}
 
     def get_positions(self, *, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Get current positions."""

@@ -1,6 +1,7 @@
 """
 K线数据服务
 """
+import time
 from typing import Dict, List, Any, Optional
 
 from app.data_sources import DataSourceFactory
@@ -11,6 +12,7 @@ from app.config.data_sources import CryptoPublicConfig
 from app.data_providers.gate_public_market import get_gate_spot_klines
 from app.data_providers.bitget_reality_market import get_bitget_reality_klines
 from app.services.market.product_catalog import get_catalog_product
+from app.services.market_data_service import market_data
 
 logger = get_logger(__name__)
 
@@ -49,9 +51,17 @@ class KlineService:
             K线数据列表
         """
         normalized_market = DataSourceFactory.normalize_market(market or "")
+        if normalized_market == "Futures":
+            from app.services.market.dated_futures import dated_future_feed, is_dated_future
+            if is_dated_future(symbol):
+                try:
+                    dated_future_feed(symbol, required=True, allow_default=True)
+                except ValueError as exc:
+                    raise ValueError('brokerAccounts.forthright.feedMissing') from exc
         ex_key = (exchange_id or "").strip().lower()
         effective_ex_key = ex_key or str(CryptoPublicConfig.DEFAULT_EXCHANGE or "").strip().lower()
         mt_key = (market_type or "").strip().lower()
+        prefix = market_data.prefix(normalized_market, ex_key, mt_key)
         if not before_time:
             native_key = (instrument_id or "").strip()
             cache_key = f"kline:{normalized_market}:{ex_key}:{mt_key}:{native_key}:{symbol}:{timeframe}:{limit}"
@@ -59,15 +69,17 @@ class KlineService:
                 f"kline:latest:{normalized_market}:{ex_key}:{mt_key}:{native_key}:"
                 f"{symbol}:{timeframe}"
             )
+            cache_key = prefix + cache_key
+            latest_key = prefix + latest_key
+            ttl = self.cache_ttl.get(timeframe, 10)
             cached = self.cache.get(cache_key)
             if cached:
-                ttl = self.cache_ttl.get(timeframe, 300)
                 self.cache.set(latest_key, cached[-120:], ttl)
                 return cached
         
         klines = None
         catalog_product = None
-        if normalized_market == "Crypto" and ex_key and mt_key:
+        if not prefix and normalized_market == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -89,7 +101,7 @@ class KlineService:
                     limit=limit,
                     before_time=before_time,
                 )
-        if normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
+        if not prefix and normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
             try:
                 product = catalog_product or get_catalog_product(
                     market="Crypto",
@@ -109,8 +121,7 @@ class KlineService:
                 )
         if (
             not klines
-            and
-            normalized_market == "Crypto"
+            and not prefix and normalized_market == "Crypto"
             and effective_ex_key == "gate"
             and mt_key in {"", "spot"}
             and not before_time
@@ -137,7 +148,6 @@ class KlineService:
             )
         
         if klines and not before_time:
-            ttl = self.cache_ttl.get(timeframe, 300)
             self.cache.set(cache_key, klines, ttl)
             self.cache.set(latest_key, klines[-120:], ttl)
         
@@ -182,7 +192,8 @@ class KlineService:
         ex_key = (exchange_id or "").strip().lower()
         mt_key = (market_type or "").strip().lower()
         native_key = (instrument_id or "").strip()
-        cache_key = f"realtime_price:{market}:{ex_key}:{mt_key}:{native_key}:{symbol}"
+        prefix = market_data.prefix(DataSourceFactory.normalize_market(market), ex_key, mt_key)
+        cache_key = prefix + f"realtime_price:{market}:{ex_key}:{mt_key}:{native_key}:{symbol}"
         
         if not force_refresh:
             cached = self.cache.get(cache_key)
@@ -201,7 +212,7 @@ class KlineService:
         }
         
         catalog_product = None
-        if DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
+        if not prefix and DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -229,10 +240,13 @@ class KlineService:
                     'low': ticker.get('low', 0),
                     'open': ticker.get('open', 0),
                     'previousClose': ticker.get('previousClose', 0),
-                    'source': ticker.get('source') or 'ticker',
-                    'timestamp': ticker.get('timestamp'),
+                    'source': ticker.get('quote_source') or ticker.get('source') or 'ticker',
+                    'timestamp': ticker.get('quote_time') if ticker.get('quote_time') is not None else ticker.get('timestamp'),
+                    'received_at_ms': ticker.get('received_at_ms') or int(time.time() * 1000),
+                    'stale': bool(ticker.get('stale')),
                 }
-                self.cache.set(cache_key, result, 30)
+                if not result['stale']:
+                    self.cache.set(cache_key, result, 5)
                 return result
         except Exception as e:
             logger.debug(f"Ticker API failed for {market}:{symbol}, falling back to kline: {e}")
@@ -265,6 +279,7 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1m',
                     'timestamp': latest.get('time'),
+                    'received_at_ms': int(time.time() * 1000),
                 }
                 self.cache.set(cache_key, result, 30)
                 return result
@@ -299,6 +314,7 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1d',
                     'timestamp': latest.get('time'),
+                    'received_at_ms': int(time.time() * 1000),
                 }
                 self.cache.set(cache_key, result, 300)
                 return result

@@ -239,6 +239,14 @@ def _wrap_imported_module(module: Any) -> Any:
     if not isinstance(module, types.ModuleType):
         return module
 
+    if module.__name__ == 'numpy':
+        # NumPy's C reductions lazily import _methods using the calling frame's
+        # builtins. Initialize their caches in trusted code; user imports of
+        # private modules remain forbidden by both validation and the importer.
+        sample = module.array([1.0, 2.0])
+        for operation in ('mean', 'std', 'var', 'sum', 'prod', 'min', 'max', 'any', 'all'):
+            getattr(sample, operation)()
+
     proxy = _SafeModuleProxy(getattr(module, '__name__', 'safe_module'))
     for name, value in module.__dict__.items():
         if name in _DANGEROUS_METHOD_NAMES or name in _BLOCKED_MODULE_ATTRS:
@@ -823,10 +831,11 @@ def safe_exec_isolated(
             "timeout": int(timeout),
             "max_memory_mb": int(max_memory_mb),
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):
+        logger.exception("Sandbox input serialization failed")
         return {
             'success': False,
-            'error': f"Sandbox input serialization failed: {exc}",
+            'error': "Sandbox input serialization failed",
             'result': None,
         }
 
@@ -865,10 +874,11 @@ def safe_exec_isolated(
             'error': f"Code execution timed out after {timeout} seconds; subprocess terminated",
             'result': None,
         }
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError):
+        logger.exception("Failed to start sandbox worker")
         return {
             'success': False,
-            'error': f"Failed to start sandbox worker: {exc}",
+            'error': "Failed to start sandbox worker",
             'result': None,
         }
 
@@ -880,11 +890,11 @@ def safe_exec_isolated(
         }
     try:
         response = json.loads(stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        detail = _redact_sensitive_text(stderr.decode("utf-8", errors="replace"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.exception("Sandbox worker returned an invalid response")
         return {
             'success': False,
-            'error': f"Sandbox worker returned an invalid response: {exc}; {detail[:500]}",
+            'error': "Sandbox worker returned an invalid response",
             'result': None,
         }
     if isinstance(response.get("result"), dict):
@@ -927,10 +937,11 @@ def safe_discover_strategy_isolated(
             "max_memory_mb": int(max_memory_mb),
             "parent_memory_limit": sys.platform == "win32",
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):
+        logger.exception("Sandbox input serialization failed")
         return {
             'success': False,
-            'error': f"Sandbox input serialization failed: {exc}",
+            'error': "Sandbox input serialization failed",
             'result': None,
         }
 
@@ -982,10 +993,11 @@ def safe_discover_strategy_isolated(
             'error': f"Code execution timed out after {timeout:g} seconds; subprocess terminated",
             'result': None,
         }
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError):
+        logger.exception("Failed to start sandbox worker")
         return {
             'success': False,
-            'error': f"Failed to start sandbox worker: {exc}",
+            'error': "Failed to start sandbox worker",
             'result': None,
         }
 

@@ -52,6 +52,7 @@ from app.services.strategy_lifecycle import (
 from app.services.strategy_runtime.exit_residuals import reconcile_spot_exit_residuals
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 
 logger = get_logger(__name__)
 
@@ -465,6 +466,7 @@ def _activate_position_sync_fd_backoff(reason: str) -> None:
 
 
 class PendingOrderPositionSyncMixin:
+    @request_priority()
     def _sync_positions_best_effort(self, target_strategy_id: Optional[int] = None) -> None:
         """
         Refresh the account-level exchange mirror, and drop L3 strategy legs that a fresh
@@ -640,7 +642,7 @@ class PendingOrderPositionSyncMixin:
 
                     # Try to create the client; skip strategies with invalid exchange config.
                     try:
-                        client = create_client(exchange_config, market_type=market_type)
+                        client = create_client(exchange_config, market_type=market_type, user_id=sync_user_id)
                     except Exception as e:
                         msg = str(e)
                         if is_fatal_exchange_error(msg):
@@ -964,7 +966,7 @@ class PendingOrderPositionSyncMixin:
                         # IBKR US-stock positions. `quantity` is signed: >0 = long, <0 = short.
                         # Mirror both sides because IBKR stock positions are signed.
                         try:
-                            positions = client.get_positions() or []
+                            positions = client.get_positions(raise_on_error=True)
                         except Exception as e:
                             msg = str(e)
                             if is_file_descriptor_exhausted(e):
@@ -1040,6 +1042,15 @@ class PendingOrderPositionSyncMixin:
                                     exch_entry_price.setdefault(sym, {"long": 0.0, "short": 0.0})[side_str] = avg
                         # Continue to reconciliation logic below
 
+                    elif exchange_id in {"tiger", "webull", "forthright"}:
+                        from app.services.live_trading.broker_snapshot import broker_position_maps
+
+                        if getattr(client, "is_futures", False):
+                            raise ValueError("Automated futures position sync is unsupported")
+                        exch_size, exch_entry_price, exch_inst_id = broker_position_maps(
+                            client.get_positions(raise_on_error=True)
+                        )
+
                     elif market_type == "spot":
                         from app.services.live_trading.spot_wallet_snapshot import list_spot_wallet_positions
                         from app.services.live_trading.symbols import _split_base_quote
@@ -1113,6 +1124,8 @@ class PendingOrderPositionSyncMixin:
 
                 try:
                     cred_id = credential_id_from_exchange_config(exchange_config)
+                    from app.services.live_trading.account_positions import account_position_market_type
+                    account_market = account_position_market_type(market_type, exchange_id)
                     legs = account_legs_from_exchange_maps(
                         exch_size, exch_entry_price, exch_inst_id
                     )
@@ -1120,7 +1133,7 @@ class PendingOrderPositionSyncMixin:
                         user_id=int(sync_user_id),
                         credential_id=cred_id,
                         exchange_id=str(exchange_id or ""),
-                        market_type=str(market_type or "swap"),
+                        market_type=account_market,
                         legs=legs,
                     )
                     if snapshot_started_at > 0:
@@ -1128,7 +1141,7 @@ class PendingOrderPositionSyncMixin:
                             user_id=int(sync_user_id),
                             credential_id=cred_id,
                             exchange_id=str(exchange_id or ""),
-                            market_type=str(market_type or "swap"),
+                            market_type=account_market,
                             account_rows=[
                                 {
                                     "symbol": leg.symbol,
@@ -1153,7 +1166,7 @@ class PendingOrderPositionSyncMixin:
 
                 if client is None:
                     try:
-                        client = create_client(exchange_config, market_type=market_type)
+                        client = create_client(exchange_config, market_type=market_type, user_id=sync_user_id)
                     except Exception as client_err:
                         logger.debug(
                             "[PositionSync] Strategy %s could not create client for flat-close reconcile: %s",

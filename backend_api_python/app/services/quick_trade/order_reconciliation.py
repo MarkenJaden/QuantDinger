@@ -97,7 +97,7 @@ def reconcile_quick_trade_orders(
             user_id,
             {"market_type": market_type},
         )
-        client = create_exchange_client(config, market_type=market_type)
+        client = create_exchange_client(config, market_type=market_type, user_id=user_id)
         order_ids = ",".join(
             str(row.get("exchange_order_id") or "") for row in candidates[:8]
         )
@@ -120,12 +120,17 @@ def reconcile_quick_trade_orders(
         if not updates:
             return
 
+        changed = False
         with get_db_connection() as db:
             cur = db.cursor()
             for row in candidates:
                 update = updates.get(int(row.get("id") or 0))
                 if not update:
                     continue
+                changed = changed or row.get("status") != update.get("status") or any(
+                    float(row.get(key) or 0) != float(update.get(key) or 0)
+                    for key in ("filled_amount", "avg_fill_price")
+                )
                 stored_raw = row.get("raw_result") or {}
                 if isinstance(stored_raw, str):
                     try:
@@ -142,17 +147,19 @@ def reconcile_quick_trade_orders(
                 cur.execute(
                     """
                     UPDATE qd_quick_trades
-                    SET status = %s,
-                        filled_amount = %s,
-                        avg_fill_price = %s,
-                        raw_result = %s
+                    SET status = CASE WHEN status IN ('filled', 'cancelled') THEN status ELSE %s END,
+                        filled_amount = GREATEST(COALESCE(filled_amount, 0), %s),
+                        avg_fill_price = CASE WHEN COALESCE(filled_amount, 0) <= %s THEN %s ELSE avg_fill_price END,
+                        raw_result = jsonb_set(COALESCE(raw_result, '{}'::jsonb), '{_quick_trade}',
+                            COALESCE(raw_result->'_quick_trade', '{}'::jsonb) || %s::jsonb)
                     WHERE id = %s AND user_id = %s AND credential_id = %s
                     """,
                     (
                         update["status"],
                         update["filled_amount"],
+                        update["filled_amount"],
                         update["avg_fill_price"],
-                        json.dumps(stored_raw, ensure_ascii=False),
+                        json.dumps({"exchange_status": update["exchange_status"]}),
                         row.get("id"),
                         user_id,
                         credential_id,
@@ -161,5 +168,8 @@ def reconcile_quick_trade_orders(
                 row.update(update, raw_result=stored_raw)
             db.commit()
             cur.close()
+        if changed:
+            from app.services.account_changes import publish_account_change
+            publish_account_change(user_id, credential_id)
     except Exception as exc:
         logger.info("Quick Trade order reconciliation deferred: %s", exc)

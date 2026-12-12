@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import requests
 
 from app.data_sources.candle_calendar import candle_open
+from app.utils.binance_request_guard import binance_request_guard, traced_binance_request
 
 
 SUPPORTED_EXCHANGES = ("binance", "bitget", "bybit", "okx", "gate", "htx")
@@ -156,7 +157,6 @@ class NativeCryptoPublicClient:
         self._markets_lock = threading.Lock()
         self._request_lock = threading.Lock()
         self._last_request_at = 0.0
-        self._session_local = threading.local()
         self._proxies = {"http": proxy, "https": proxy} if proxy else None
         self._okx_host = str(okx_host or "www.okx.com").strip()
 
@@ -168,21 +168,32 @@ class NativeCryptoPublicClient:
             self._last_request_at = time.monotonic()
 
     def _http_session(self) -> requests.Session:
-        session = getattr(self._session_local, "value", None)
-        if session is None:
-            session = requests.Session()
-            self._session_local.value = session
-        return session
+        from app.utils.market_http import public_session
+
+        return public_session()
 
     def _get(self, url: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        self._throttle()
-        response = self._http_session().get(
+        from app.utils.exchange_request_guard import exchange_request_guard, venue_for_url
+        from app.utils.exchange_request_policy import legacy_read_limit
+
+        # Keep pacing for legacy settings and custom OKX hosts outside the guard.
+        if legacy_read_limit(self.id) is not None or (self.id == "okx" and not venue_for_url(url)):
+            self._throttle()
+        binance_request_guard.before_request(url, public=True, params=params)
+        scope = exchange_request_guard.before_request(url, params=params)
+        response = traced_binance_request(lambda: self._http_session().get(
             url,
             params=params or {},
             timeout=self.timeout,
             proxies=self._proxies,
             headers={"User-Agent": "QuantDinger/5 public-market"},
-        )
+        ), url)
+        try:
+            binance_request_guard.observe(url, response.status_code, getattr(response, "headers", {}), response.text)
+            exchange_request_guard.observe(scope, response.status_code, getattr(response, "headers", {}), response.text)
+        except Exception:
+            response.close()
+            raise
         try:
             response.raise_for_status()
         except requests.HTTPError as exc:

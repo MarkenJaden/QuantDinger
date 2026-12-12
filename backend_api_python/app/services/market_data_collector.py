@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 import yfinance as yf
 import pandas as pd
 import requests
+from app.utils.binance_request_guard import guarded_binance_request
 
 from app.data_sources import DataSourceFactory
 from app.services.kline import KlineService
@@ -858,6 +859,7 @@ class MarketDataCollector:
             )
             return
 
+        result['quote_currency'] = info.get('currency') or ('HKD' if is_hk else 'CNY')
         field_metadata = result.get("field_metadata")
         if not isinstance(field_metadata, dict):
             field_metadata = {}
@@ -1111,6 +1113,7 @@ class MarketDataCollector:
                 info = {}
             else:
                 source_parts.append("yfinance")
+                result['quote_currency'] = info.get('currency') or 'USD'
                 set_metric('pe_ratio', info.get('trailingPE') or info.get('forwardPE'), source="yfinance", unit="multiple", period_type="ttm")
                 set_metric('pb_ratio', info.get('priceToBook'), source="yfinance", unit="multiple", period_type="current")
                 set_metric('market_cap', info.get('marketCap'), source="yfinance", unit="currency", period_type="current")
@@ -1240,6 +1243,8 @@ class MarketDataCollector:
             return sum(clean) if len(clean) == count else None
 
         balance_fields = {
+            "cash_and_equivalents": ("Cash And Cash Equivalents", "Cash"),
+            "inventory": ("Inventory",),
             "total_assets": ("Total Assets",),
             "total_liabilities": ("Total Liabilities Net Minority Interest", "Total Liab"),
             "total_equity": ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"),
@@ -1249,6 +1254,7 @@ class MarketDataCollector:
             "current_liabilities": ("Current Liabilities", "Total Current Liabilities"),
         }
         income_fields = {
+            "ebitda": ("EBITDA",),
             "total_revenue": ("Total Revenue", "Revenue", "Net Sales"),
             "gross_profit": ("Gross Profit",),
             "operating_income": ("Operating Income",),
@@ -1256,7 +1262,7 @@ class MarketDataCollector:
             "eps": ("Diluted EPS", "Basic EPS"),
         }
         cash_flow_fields = {
-            "operating_cash_flow": ("Operating Cash Flow", "Total Cash From Operating Activities"),
+            "operating_cash_flow": ("Operating Cash Flow", "Total Cash From Operating Activities", "Cash Flowsfromusedin Operating Activities Direct"),
             "capital_expenditure": ("Capital Expenditure", "Capital Expenditures"),
             "financing_cash_flow": ("Financing Cash Flow", "Total Cash From Financing Activities"),
             "free_cash_flow": ("Free Cash Flow",),
@@ -1918,7 +1924,7 @@ class MarketDataCollector:
             "long_short_ratio": None, "source": "", "field_metadata": {},
         }
         try:
-            contract_response = requests.get(
+            contract_response = guarded_binance_request(requests.get,
                 f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{contract}",
                 headers={"Accept": "application/json"},
                 timeout=6,
@@ -1941,7 +1947,7 @@ class MarketDataCollector:
             logger.debug("Gate public funding failed for %s: %s", contract, exc)
 
         try:
-            stats_response = requests.get(
+            stats_response = guarded_binance_request(requests.get,
                 "https://api.gateio.ws/api/v4/futures/usdt/contract_stats",
                 params={"contract": contract, "interval": "1d", "limit": 2},
                 headers={"Accept": "application/json"},
@@ -1989,7 +1995,7 @@ class MarketDataCollector:
             "long_short_ratio": None, "source": "", "field_metadata": {},
         }
         try:
-            funding_response = requests.get(
+            funding_response = guarded_binance_request(requests.get,
                 "https://www.okx.com/api/v5/public/funding-rate-history",
                 params={"instId": instrument, "limit": 2},
                 timeout=6,
@@ -2009,7 +2015,7 @@ class MarketDataCollector:
         except Exception as exc:
             logger.debug("OKX public funding failed for %s: %s", instrument, exc)
         try:
-            oi_response = requests.get(
+            oi_response = guarded_binance_request(requests.get,
                 "https://www.okx.com/api/v5/public/open-interest",
                 params={"instType": "SWAP", "instId": instrument},
                 timeout=6,
@@ -2055,7 +2061,7 @@ class MarketDataCollector:
 
         fallback = {"field_metadata": {}}
         try:
-            funding_resp = requests.get(
+            funding_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/fapi/v1/fundingRate",
                 params={"symbol": pair, "limit": 1},
                 timeout=8,
@@ -2078,7 +2084,7 @@ class MarketDataCollector:
             logger.debug(f"Binance funding fallback failed for {pair}: {e}")
 
         try:
-            oi_resp = requests.get(
+            oi_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/futures/data/openInterestHist",
                 params={"symbol": pair, "period": "1d", "limit": 2},
                 timeout=8,
@@ -2110,7 +2116,7 @@ class MarketDataCollector:
             logger.debug(f"Binance open interest fallback failed for {pair}: {e}")
 
         try:
-            ratio_resp = requests.get(
+            ratio_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
                 params={"symbol": pair, "period": "1d", "limit": 1},
                 timeout=8,

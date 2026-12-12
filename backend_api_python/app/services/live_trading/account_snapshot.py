@@ -38,10 +38,7 @@ def _user_facing_exchange_error(exc: Exception, *, context: str) -> str:
         return f"{context}：交易所鉴权失败，请更新 API Key / Secret / Passphrase"
     if "418" in msg or "rate limit" in low or "too many requests" in low:
         return f"{context}：请求过于频繁，请稍后再试"
-    short = msg.replace("\n", " ").strip()
-    if len(short) > 160:
-        short = short[:160] + "…"
-    return f"{context}：{short}" if short else f"{context}：拉取失败"
+    return f"{context}：拉取失败"
 
 
 def _error_fingerprint(line: str) -> str:
@@ -685,6 +682,59 @@ def _fetch_alpaca_snapshot(exchange_config: Dict[str, Any], errors: List[str]) -
     return [], positions, orders
 
 
+def _fetch_equity_broker_snapshot(exchange_config, errors, *, user_id=None):
+    from app.services.live_trading.broker_snapshot import broker_position_maps
+    positions, orders = [], []
+    try:
+        client = create_client(exchange_config, market_type="spot", user_id=user_id)
+        if getattr(client, "is_futures", False):
+            raise ValueError("Futures require the dedicated account endpoint")
+    except Exception:
+        errors.append("brokerAccounts.snapshotConnectionFailed")
+        return [], positions, orders
+    try:
+        raw_positions = client.get_positions(raise_on_error=True)
+        sizes, prices, instruments = broker_position_maps(raw_positions)
+        marks = {}
+        for row in raw_positions:
+            symbol = normalize_strategy_symbol(row.get("symbol"))
+            quantity = float(row.get("quantity", row.get("qty")))
+            side = str(row.get("side") or ("short" if quantity < 0 else "long")).lower()
+            try:
+                mark = float(row.get("mark_price") or row.get("current_price") or 0)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(mark) and mark > 0:
+                marks[(symbol, side)] = mark
+        for symbol, sides in sizes.items():
+            for side, size in sides.items():
+                if size > 0:
+                    positions.append({"symbol": symbol, "side": side, "size": size,
+                                      "entry_price": prices[symbol][side], "inst_id": instruments[symbol][side],
+                                      "mark_price": marks.get((symbol, side), 0.0),
+                                      "market_type": "spot"})
+    except Exception:
+        errors.append("brokerAccounts.snapshotPositionsFailed")
+    try:
+        rows = (client.get_open_orders(raise_on_error=True) if exchange_config.get("exchange_id") == "ibkr"
+                else client.get_orders(status="open", limit=500, raise_on_error=True))
+        for item in rows:
+            orders.append({
+                "symbol": normalize_strategy_symbol(item.get("symbol")), "market_type": "spot",
+                "exchange_order_id": str(item.get("id") or item.get("orderId") or ""),
+                "side": str(item.get("side") or item.get("action") or "").lower(),
+                "order_type": str(item.get("order_type") or item.get("orderType") or "").lower(),
+                "price": float(item.get("limit_price") or item.get("limitPrice") or 0),
+                "amount": abs(float(item.get("qty") or item.get("quantity") or 0)),
+                "filled": abs(float(item.get("filled_qty") or item.get("filled") or 0)),
+                "status": str(item.get("status") or ""),
+            })
+    except Exception:
+        orders = []
+        errors.append("brokerAccounts.snapshotOrdersFailed")
+    return [], positions, orders
+
+
 def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any]:
     """Live fetch swap/spot legs + open orders for one credential."""
     cred = int(credential_id or 0)
@@ -716,6 +766,11 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
 
     if exchange_id == "alpaca":
         sp, st, od = _fetch_alpaca_snapshot(exchange_config, errors)
+        swap_all.extend(sp)
+        spot_all.extend(st)
+        orders_all.extend(od)
+    elif exchange_id in {"tiger", "webull", "forthright", "ibkr"}:
+        sp, st, od = _fetch_equity_broker_snapshot(exchange_config, errors, user_id=int(user_id))
         swap_all.extend(sp)
         spot_all.extend(st)
         orders_all.extend(od)

@@ -25,6 +25,7 @@ from app.services.live_trading.base import (
 )
 from app.services.live_trading.ws_order_transport import submit_okx_order
 from app.utils.numeric_precision import floor_decimal_to_step, format_decimal
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 
 logger = logging.getLogger(__name__)
 from app.services.live_trading.symbols import to_okx_swap_inst_id, to_okx_spot_inst_id
@@ -666,12 +667,7 @@ class OkxClient(BaseRestClient):
     def _read_configured_leverage(
         self, *, inst_id: str, mgn_mode: str = "cross", pos_side: str = ""
     ) -> Optional[int]:
-        """Read leverage from open position or account leverage-info."""
-        current = self._read_effective_leverage(
-            inst_id=inst_id, mgn_mode=mgn_mode, pos_side=pos_side
-        )
-        if current is not None:
-            return current
+        """Read current configuration directly, including when the account is flat."""
         iid = str(inst_id or "").strip()
         if not iid:
             return None
@@ -680,7 +676,7 @@ class OkxClient(BaseRestClient):
         try:
             resp = self.get_leverage_info(inst_id=iid, mgn_mode=mm)
         except Exception:
-            return None
+            resp = {}
         rows = (resp.get("data") or []) if isinstance(resp, dict) else []
         fallback: Optional[int] = None
         for row in rows:
@@ -701,7 +697,11 @@ class OkxClient(BaseRestClient):
                 return lev
             if fallback is None:
                 fallback = lev
-        return fallback
+        if fallback is not None:
+            return fallback
+        return self._read_effective_leverage(
+            inst_id=inst_id, mgn_mode=mgn_mode, pos_side=pos_side
+        )
 
     def set_leverage(self, *, inst_id: str, lever: float, mgn_mode: str = "cross", pos_side: str = "") -> bool:
         """
@@ -714,10 +714,8 @@ class OkxClient(BaseRestClient):
           - mgnMode: cross / isolated
           - posSide: net / long / short (required depending on posMode)
 
-        On OKX error 59669 (algo orders blocking leverage change), automatically
-        cancels all outstanding algo orders and retries up to 3 times with
-        increasing backoff. After each cancellation, verifies that no algo orders
-        remain before retrying.
+        On OKX error 59669, preserve existing algo orders by default. Automatic
+        cancellation and bounded retries require the explicit cancellation opt-in.
         """
         iid = str(inst_id or "").strip()
         if not iid:
@@ -744,11 +742,6 @@ class OkxClient(BaseRestClient):
 
         cache_key = f"{iid}:{mm}:{ps}:{lv}"
         now = time.time()
-        cached = self._lev_cache.get(cache_key)
-        if cached:
-            ts, ok = cached
-            if ok and (now - float(ts or 0.0)) <= float(self._lev_cache_ttl_sec or 60.0):
-                return True
 
         current_lev = self._read_configured_leverage(inst_id=iid, mgn_mode=mm, pos_side=ps)
         if current_lev == lv:
@@ -776,6 +769,15 @@ class OkxClient(BaseRestClient):
             except LiveTradingError as e:
                 error_text = str(e)
                 if "59669" in error_text or "Cancel cross-margin trailing" in error_text:
+                    if not cancel_all_algo_orders_enabled():
+                        if self._read_configured_leverage(
+                            inst_id=iid, mgn_mode=mm, pos_side=ps
+                        ) == lv:
+                            return True
+                        raise LiveTradingError(
+                            f"OKX error 59669: existing algo orders block leverage change on {iid}. "
+                            "Protective orders were preserved; review the account leverage and orders."
+                        ) from e
                     if attempt >= MAX_RETRIES:
                         if self._read_configured_leverage(
                             inst_id=iid, mgn_mode=mm, pos_side=ps
@@ -1304,6 +1306,7 @@ class OkxClient(BaseRestClient):
         market_type: str = "swap",
         max_wait_sec: float = 3.0,
         poll_interval_sec: float = 0.5,
+        include_fees: bool = True,
     ) -> Dict[str, Any]:
         """
         Poll order detail / fills to obtain (best-effort) executed size and average price.
@@ -1362,6 +1365,14 @@ class OkxClient(BaseRestClient):
                     fees_by_ccy={currency: fee}, fee_status='actual' if fee else 'actual_zero',
                     state=state, order=last_order, filled_unit='base')
 
+            if not include_fees:
+                remaining = end_ts - time.time()
+                if state in ("filled", "canceled", "cancelled") or remaining <= 0:
+                    return dict(filled=filled, avg_price=avg_price, fee=0.0, fee_ccy="",
+                        fees_by_ccy={}, fee_status="pending", state=state, order=last_order, filled_unit="base")
+                time.sleep(min(float(poll_interval_sec or 0.5), remaining))
+                continue
+
             # Prefer fills endpoint for fee (and more reliable avg/filled aggregation).
             try:
                 inst_type = "SPOT" if mt == "spot" else "SWAP"
@@ -1418,6 +1429,8 @@ class OkxClient(BaseRestClient):
                         "fills": last_fills,
                         "filled_unit": "base",
                     }
+            except ExchangeRateLimitError:
+                end_ts = time.time()
             except Exception:
                 pass
 

@@ -70,6 +70,21 @@ def test_api_startup_does_not_launch_process_local_services(monkeypatch):
     startup.run_startup_hooks(Flask(__name__))
 
 
+@pytest.mark.parametrize("usdt,usdc,expected", [("false", "true", 1), ("true", "false", 1), ("false", "false", 0)])
+def test_payment_worker_starts_for_either_stablecoin(monkeypatch, usdt, usdc, expected):
+    from unittest.mock import Mock
+    from app import startup
+    import app.services.usdt_payment_service as payment_module
+
+    worker = Mock()
+    monkeypatch.setenv("USDT_PAY_ENABLED", usdt)
+    monkeypatch.setenv("USDC_PAY_ENABLED", usdc)
+    monkeypatch.setattr(startup, "_is_debug_reloader_parent", lambda: False)
+    monkeypatch.setattr(payment_module, "get_usdt_order_worker", lambda: worker)
+    startup.start_usdt_order_worker()
+    assert worker.start.call_count == expected
+
+
 def test_pending_order_worker_cannot_be_disabled_by_legacy_env(monkeypatch):
     from app import startup
 
@@ -84,20 +99,24 @@ def test_pending_order_worker_cannot_be_disabled_by_legacy_env(monkeypatch):
             return True
 
     worker = Worker()
+    quote_worker = Worker()
     monkeypatch.setenv("ENABLE_PENDING_ORDER_WORKER", "false")
     monkeypatch.setattr(startup, "get_pending_order_worker", lambda: worker)
     monkeypatch.setattr(startup, "start_execution_stream_supervisor", lambda: None)
     monkeypatch.setattr(startup, "start_grid_fill_poller", lambda: None)
+    monkeypatch.setattr(startup, "_watchlist_quote_collector", quote_worker)
 
     startup._start_trading_support_services()
 
     assert worker.start_calls == 1
+    assert quote_worker.start_calls == 1
 
 
 def test_config_loader_does_not_override_supervisor_environment(monkeypatch):
     import dotenv
     from app.utils import config_loader
 
+    monkeypatch.delenv("QUANTDINGER_ENV_FILE", raising=False)
     calls = []
     monkeypatch.setattr(
         config_loader.Path,
