@@ -17,6 +17,7 @@ from app.data_sources.native_crypto import (
 )
 from app.utils.logger import get_logger
 from app.config import CryptoPublicConfig
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 
 logger = get_logger(__name__)
 
@@ -96,7 +97,7 @@ def resolve_crypto_venue(
 
 
 class CryptoDataSource(BaseDataSource):
-    """加密货币数据源"""
+    """Fetch crypto quotes and bars from public exchange endpoints."""
     
     name = "Crypto/NativeREST"
     
@@ -297,7 +298,7 @@ class CryptoDataSource(BaseDataSource):
         _INVALID_SYMBOL_UNTIL[key] = time.time() + _invalid_symbol_ttl_sec()
     
     def _ensure_markets_loaded(self) -> bool:
-        """确保 markets 已加载（用于符号验证）"""
+        """Load exchange markets before validating symbols."""
         if self._markets_loaded and self._markets_cache is not None:
             return True
 
@@ -319,15 +320,10 @@ class CryptoDataSource(BaseDataSource):
                 return False
     
     def _normalize_symbol(self, symbol: str) -> Tuple[str, str]:
-        """
-        规范化符号格式，返回 (normalized_symbol, base_currency)
-        
-        处理各种输入格式：
-        - BTC/USDT -> BTC/USDT
-        - BTCUSDT -> BTC/USDT
-        - BTC/USDT:USDT -> BTC/USDT
-        - BTC -> BTC/USDT (默认)
-        - PI, TRX -> PI/USDT, TRX/USDT
+        """Return the normalized pair and base currency.
+
+        Accept BTC/USDT, BTCUSDT, BTC/USDT:USDT and bare assets such as BTC.
+        Use USDT as the default quote currency.
         """
         if not symbol:
             return '', ''
@@ -355,15 +351,9 @@ class CryptoDataSource(BaseDataSource):
         return f"{sym}/USDT", sym
     
     def _find_valid_symbol(self, base: str, preferred_quote: str = 'USDT') -> Optional[str]:
-        """
-        在交易所的 markets 中查找有效的符号
-        
-        Args:
-            base: 基础货币（如 'PI', 'TRX'）
-            preferred_quote: 首选的报价货币
-            
-        Returns:
-            找到的有效符号，如果找不到则返回 None
+        """Find a listed pair for the base asset, preferring the requested quote.
+
+        Return None if no pair matches.
         """
         if not self._ensure_markets_loaded():
             return None
@@ -384,14 +374,7 @@ class CryptoDataSource(BaseDataSource):
         return None
     
     def _normalize_symbol_for_exchange(self, symbol: str) -> str:
-        """
-        根据交易所特性规范化符号
-        
-        不同交易所的符号格式要求：
-        - Binance: BTC/USDT (标准格式)
-        - OKX: BTC/USDT (标准格式，但某些币种可能不支持)
-        Different providers may use different quote currencies or asset aliases.
-        """
+        """Resolve the pair for this exchange, accounting for aliases and quote currencies."""
         normalized, base = self._normalize_symbol(symbol)
         
         if not normalized or not base:
@@ -404,15 +387,19 @@ class CryptoDataSource(BaseDataSource):
         
         return normalized
 
-    def get_ticker(self, symbol: str) -> Dict[str, Any]:
-        """
-        Get the latest ticker from a native exchange public API.
+    def get_tickers(self, symbols):
+        """Batch routed pairs without loading a symbol catalog or changing venue."""
+        if getattr(self, "_allow_public_fallback", False) or not hasattr(self.exchange, "fetch_tickers"):
+            raise NotImplementedError
+        pairs = {symbol: self._normalize_symbol(symbol)[0] for symbol in symbols}
+        if len(pairs) == 1:
+            symbol, pair = next(iter(pairs.items()))
+            return {symbol: self.exchange.fetch_ticker(pair)}
+        ticks = self.exchange.fetch_tickers(set(pairs.values()))
+        return {symbol: ticks[pair] for symbol, pair in pairs.items() if pair in ticks}
 
-        Accepts common formats:
-        - BTC/USDT, BTCUSDT, BTC/USDT:USDT
-        - PI, TRX (will be normalized and searched across exchanges)
-        - 自动适配不同交易所的符号格式要求
-        """
+    def get_ticker(self, symbol: str) -> Dict[str, Any]:
+        """Fetch a native public ticker for a pair or a bare asset such as BTC."""
         if not symbol or not symbol.strip():
             return {'last': 0, 'symbol': symbol}
 
@@ -469,9 +456,11 @@ class CryptoDataSource(BaseDataSource):
             
             if is_symbol_error:
                 self._mark_invalid_symbol(normalized, e)
+            elif isinstance(e, ExchangeRateLimitError):
+                logger.debug("Ticker request deferred for %s on %s: %s", normalized, self.exchange.id, e)
             else:
                 logger.warning(
-                    f"Symbol '{symbol}' (normalized: {normalized}) not found on {self.exchange.id}. "
+                    f"Ticker request failed for '{symbol}' (normalized: {normalized}) on {self.exchange.id}. "
                     f"Error: {str(e)[:100]}"
                 )
         
@@ -505,7 +494,7 @@ class CryptoDataSource(BaseDataSource):
         *,
         closed_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """获取加密货币K线数据"""
+        """Fetch cryptocurrency bars for the requested interval."""
         self._clear_last_failure()
         klines = []
         symbol_pair = ""
@@ -635,7 +624,7 @@ class CryptoDataSource(BaseDataSource):
                 if len(candle) < 6:
                     continue
                 klines.append(self.format_kline(
-                    timestamp=int(candle[0] / 1000),  # 毫秒转秒
+                    timestamp=int(candle[0] / 1000),  # Milliseconds to seconds.
                     open_price=candle[1],
                     high=candle[2],
                     low=candle[3],
@@ -834,7 +823,7 @@ class CryptoDataSource(BaseDataSource):
         *,
         closed_only: bool = False,
     ) -> List:
-        """获取OHLCV数据（支持分页获取完整数据）"""
+        """Fetch OHLCV bars in pages to cover the requested range."""
         try:
             if before_time:
                 total_seconds = self.calculate_time_range(timeframe, limit)
@@ -967,6 +956,8 @@ class CryptoDataSource(BaseDataSource):
                                     limit=request_limit,
                                 )
                             break
+                        except ExchangeRateLimitError:
+                            raise
                         except Exception as exc:
                             last_err = exc
                             if attempt < retry_per_batch:
@@ -1081,6 +1072,9 @@ class CryptoDataSource(BaseDataSource):
 
             return ohlcv
 
+        except ExchangeRateLimitError as e:
+            self._set_last_failure(e, symbol=symbol_pair, timeframe=timeframe)
+            return []
         except Exception as e:
             if _is_symbol_not_found_error(e):
                 self._mark_invalid_symbol(symbol_pair, e)
@@ -1123,7 +1117,7 @@ class CryptoDataSource(BaseDataSource):
         *,
         closed_only: bool = False,
     ) -> List:
-        """备用获取方法"""
+        """Fetch bars using the fallback provider."""
         # An explicit historical window must never be replaced with a recent
         # page. Returning no rows lets an unscoped research/backtest source try
         # another public venue; a live venue-scoped source fails explicitly.

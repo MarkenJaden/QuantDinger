@@ -3,6 +3,10 @@ from app.services import kline as kline_module
 
 
 class _Response:
+    status_code = 200
+    headers = {}
+    text = "[]"
+
     def raise_for_status(self):
         return None
 
@@ -32,7 +36,7 @@ def test_gate_native_candles_are_normalized_to_pure_ohlcv(monkeypatch):
         captured.update(kwargs)
         return _Response()
 
-    monkeypatch.setattr(gate_public_market.requests, "get", fake_get)
+    monkeypatch.setattr(gate_public_market, "public_get", fake_get)
     rows = gate_public_market.get_gate_spot_klines("BTC/USDT", "1D", 120)
 
     assert captured["params"] == {"currency_pair": "BTC_USDT", "interval": "1d", "limit": 120}
@@ -52,7 +56,7 @@ def test_gate_native_retries_one_transient_timeout(monkeypatch):
             raise gate_public_market.requests.Timeout("tls handshake jitter")
         return _Response()
 
-    monkeypatch.setattr(gate_public_market.requests, "get", flaky_get)
+    monkeypatch.setattr(gate_public_market, "public_get", flaky_get)
     rows = gate_public_market.get_gate_spot_klines("ETH/USDT", "1W", 10)
 
     assert len(calls) == 2
