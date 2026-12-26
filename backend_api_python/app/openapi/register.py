@@ -28,6 +28,7 @@ _PREFIX_TAGS: list[tuple[str, str]] = [
     ("/api/account", "Account"),
     ("/api/strategy-assets", "Strategy"),
     ("/api/strategies", "Strategy"),
+    ("/api/public/runs", "Strategy"),
     ("/api/bots", "Strategy"),
     ("/api/credentials", "Credentials"),
     ("/api/dashboard", "Dashboard"),
@@ -38,6 +39,7 @@ _PREFIX_TAGS: list[tuple[str, str]] = [
     ("/api/{broker}", "Account"),
     ("/api/tiger", "Tiger Brokers"),
     ("/api/webull", "Webull"),
+    ("/api/forthright", "Forthright"),
     ("/api/global-market", "GlobalMarket"),
     ("/api/community", "Community"),
     ("/api/fast-analysis", "FastAnalysis"),
@@ -65,6 +67,7 @@ def register_human_blueprints(api: Api) -> None:
     from app.routes.user import user_blp
     from app.routes.kline import kline_blp
     from app.routes.backtest_center import backtest_center_blp
+    from app.routes import backtest_review_routes  # noqa: F401
     from app.routes.strategy_evolution import strategy_evolution_blp
     from app.routes.market import market_blp
     from app.routes.universe import universe_blp
@@ -72,13 +75,16 @@ def register_human_blueprints(api: Api) -> None:
     import app.routes.fundamental_sync  # noqa: F401
     from app.routes.market_modules import market_modules_blp
     from app.routes.ai_chat import ai_chat_blp
+    from app.routes.copilot_research import blp as copilot_research_blp
     from app.routes.indicator import indicator_blp
     from app.routes.indicator_signal_alerts import indicator_signal_alerts_blp
     from app.routes.strategy import strategy_blp
     from app.routes.credentials import credentials_blp
     from app.routes.dashboard import dashboard_blp
     from app.routes.settings import settings_blp
+    from app.routes import storage_settings  # noqa: F401
     from app.routes.portfolio import portfolio_blp
+    from app.services.asset_overview.routes import assets_blp
     from app.routes.ibkr import ibkr_blp
     from app.routes.alpaca import alpaca_blp
     from app.routes.openapi_brokers import openapi_brokers_blp
@@ -101,6 +107,7 @@ def register_human_blueprints(api: Api) -> None:
         (factors_blp, "/api/factors"),
         (market_modules_blp, "/api/market-modules"),
         (ai_chat_blp, "/api/ai"),
+        (copilot_research_blp, "/api/ai"),
         (indicator_blp, "/api/indicator"),
         (indicator_signal_alerts_blp, "/api/indicator"),
         (strategy_blp, "/api"),
@@ -108,6 +115,7 @@ def register_human_blueprints(api: Api) -> None:
         (dashboard_blp, "/api/dashboard"),
         (settings_blp, "/api/settings"),
         (portfolio_blp, "/api/portfolio"),
+        (assets_blp, "/api/portfolio"),
         (ibkr_blp, "/api/ibkr"),
         (alpaca_blp, "/api/alpaca"),
         (openapi_brokers_blp, "/api"),
@@ -132,6 +140,50 @@ def register_human_blueprints(api: Api) -> None:
 _SSE_PATHS = frozenset({
     "/api/indicator/aiGenerate",
 })
+
+
+def _document_advertisements(paths: dict) -> None:
+    operations = paths.get("/api/settings/advertisements", {})
+    for method in ("get", "put"):
+        operation = operations.get(method)
+        if operation is None:
+            continue
+        operation["security"] = [{"HumanJWT": []}]
+        operation["responses"].update({
+            "401": {"description": "Authentication required"},
+            "403": {"description": "Administrator role required"},
+        })
+        if method == "get":
+            operation["summary"] = "Read advertisement configuration (administrators only)"
+            continue
+        operation["summary"] = "Replace advertisements using optimistic revision checking"
+        operation["responses"]["409"] = {"description": "Revision conflict; reload before saving"}
+        operation["requestBody"] = {
+            "required": True,
+            "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["items", "revision"],
+                "properties": {
+                    "revision": {"type": "integer", "minimum": 0},
+                    "items": {
+                        "type": "array", "maxItems": 40,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "name", "image_url", "target_url", "position", "sort_order", "enabled"],
+                            "properties": {
+                                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "name": {"type": "string", "minLength": 1, "maxLength": 80},
+                                "image_url": {"type": "string", "format": "uri", "maxLength": 2048},
+                                "target_url": {"type": "string", "format": "uri", "maxLength": 2048},
+                                "position": {"type": "string", "enum": ["sidebar", "accounts"]},
+                                "sort_order": {"type": "integer", "minimum": 0, "maximum": 9999},
+                                "enabled": {"type": "boolean"},
+                            },
+                        },
+                    },
+                },
+            }}},
+        }
 
 
 def enrich_spec(spec_dict: dict) -> dict:
@@ -220,6 +272,32 @@ def enrich_spec(spec_dict: dict) -> dict:
             if not op.get("summary"):
                 op["summary"] = _title(op["operationId"])
             _normalize_operation_docs(op)
+            if path == "/api/public/runs/{token}":
+                op.update({"x-visibility": "public", "security": []})
+                op["parameters"] = [{
+                    "name": "history", "in": "query", "required": False,
+                    "description": (
+                        "Optional historyId from the same link. Omit to retrieve the full published snapshot. "
+                        "If reuseHistory is true, restore the prior trades when present, prepend the prior curve "
+                        "without its last point to the returned curve when present, and remove reuseHistory "
+                        "before verifying the snapshot digest."
+                    ),
+                    "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                }]
+                op["responses"]["404"] = {"description": "Unknown, expired or revoked link."}
+            elif path in {"/api/strategies/{sid}/share", "/api/strategies/ai-investment", "/api/strategies/{sid}/ai-usage"}:
+                op.update({"x-visibility": "private", "security": [{"HumanJWT": []}]})
+            if path == "/api/strategies/{sid}/ai-usage":
+                op["parameters"] = [{"name": "view", "in": "query", "schema": {
+                    "type": "string", "enum": ["credits", "decisions"], "default": "credits",
+                }}, {"name": "page", "in": "query", "schema": {
+                    "type": "integer", "minimum": 1, "maximum": 9999999, "default": 1,
+                }}, {"name": "q", "in": "query", "description": "Decision text, symbol or review ID.", "schema": {
+                    "type": "string", "maxLength": 100,
+                }}, {"name": "action", "in": "query", "description": "Decision history only.", "schema": {
+                    "type": "string", "enum": ["hold", "rebalance", "exit", "failed", "discarded"],
+                }}]
+                op["responses"]["404"] = {"description": "No owned AI investment deployment."}
             if tag:
                 op["tags"] = [tag]
             if path_parameter_names:
@@ -271,4 +349,5 @@ def enrich_spec(spec_dict: dict) -> dict:
                 else:
                     op["x-visibility"] = "internal"
 
+    _document_advertisements(paths)
     return spec_dict

@@ -9,6 +9,23 @@ from typing import Any, Dict, List
 FRIENDLY_ERROR_PATTERNS = [
     (
         re.compile(
+            r"(?<!\d)-4411(?!\d)|Please\s+sign\s+TradFi[- ]Perps?\s+agreement",
+            re.IGNORECASE,
+        ),
+        "quickTrade.errorHints.binanceTradFiAgreement",
+    ),
+    (
+        re.compile(
+            r"(?<!\d)-1121(?!\d)|\binvalid (?:symbol|contract code)\b|"
+            r"\bsymbol (?:is )?(?:invalid|not found|not exist|does not exist|not supported)\b|"
+            r"\b(?:CONTRACT_NOT_FOUND|INVALID_CURRENCY_PAIR|INVALID_CONTRACT|INVALID_SYMBOL|invalid-symbol|invalid-contract-code)\b|"
+            r"\binstrument (?:ID )?(?:does not exist|doesn't exist|is not available)\b",
+            re.IGNORECASE,
+        ),
+        "quickTrade.errorHints.symbolUnavailable",
+    ),
+    (
+        re.compile(
             r"HTTP\s*451|\b451\b|restricted location|service unavailable from a restricted location",
             re.IGNORECASE,
         ),
@@ -30,7 +47,8 @@ FRIENDLY_ERROR_PATTERNS = [
     ),
     (
         re.compile(
-            r"invalid.{0,10}size|invalid.{0,10}(qty|quantity|amount|volume)|Order size.{0,20}(too small|below|minimum)|MIN_NOTIONAL|too many decimals|170137",
+            r"invalid.{0,10}size|invalid.{0,10}(qty|quantity|amount|volume)|Order size.{0,20}(too small|below|minimum)|"
+            r"MIN_NOTIONAL|(?<!\d)-4164(?!\d)|too many decimals|170137",
             re.IGNORECASE,
         ),
         "quickTrade.errorHints.invalidSize",
@@ -41,13 +59,6 @@ FRIENDLY_ERROR_PATTERNS = [
             re.IGNORECASE,
         ),
         "quickTrade.errorHints.invalidPrice",
-    ),
-    (
-        re.compile(
-            r"(?<!\d)-4411(?!\d)|Please\s+sign\s+TradFi[- ]Perps?\s+agreement",
-            re.IGNORECASE,
-        ),
-        "quickTrade.errorHints.binanceTradFiAgreement",
     ),
     (
         re.compile(
@@ -86,7 +97,8 @@ FRIENDLY_ERROR_PATTERNS = [
 
 def parse_trade_error_hint(error_str: str) -> str:
     """Return an i18n key hint for common exchange trading errors."""
-    text = str(error_str or "")
+    # Adapter diagnostics contain parameter names, not additional venue errors.
+    text = str(error_str or "").partition(" | debug:")[0]
     for pattern, hint_key in FRIENDLY_ERROR_PATTERNS:
         if pattern.search(text):
             return hint_key

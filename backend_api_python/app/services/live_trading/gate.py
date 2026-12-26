@@ -22,10 +22,12 @@ from typing import Any, Dict, Optional, Tuple, Union
 from urllib.parse import urlencode
 
 from app.services.live_trading.base import BaseRestClient, LiveOrderResult, LiveTradingError
+from app.services.live_trading.public_specs import public_spec
 from app.services.live_trading.ws_order_transport import submit_gate_order
-from app.services.live_trading.symbols import to_gate_currency_pair
+from app.services.live_trading.symbols import ticker_for_symbol, to_gate_currency_pair
 from app.services.live_trading.gate_spot_fill import parse_gate_spot_fill
 from app.utils.numeric_precision import floor_decimal_to_step
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +42,9 @@ def _gate_decimal_text(value: Union[Decimal, float, int, str]) -> str:
     return format(Decimal(str(value)), "f")
 
 
-def _gate_ticker_response_to_normalized(raw: Any) -> Dict[str, Any]:
+def _gate_ticker_response_to_normalized(row: Dict[str, Any]) -> Dict[str, Any]:
     """Parse Gate spot/futures tickers API (array of one row) into a dict with float ``last`` for quick_trade."""
-    row: Dict[str, Any] = {}
-    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
-        row = raw[0]
-    elif isinstance(raw, dict) and raw:
-        row = raw
-    else:
+    if not row:
         return {}
     last = 0.0
     for key in ("last", "mark_price", "index_price", "close", "price"):
@@ -190,6 +187,7 @@ class _GateBase(BaseRestClient):
 
 
 class GateSpotClient(_GateBase):
+    @public_spec("id")
     def get_currency_pair(self, *, symbol: str) -> Dict[str, Any]:
         """Return native public spot amount/price precision and minimums."""
         pair = to_gate_currency_pair(symbol)
@@ -205,7 +203,7 @@ class GateSpotClient(_GateBase):
     def get_ticker(self, *, symbol: str) -> Dict[str, Any]:
         pair = to_gate_currency_pair(symbol)
         raw = self._public_request("GET", "/api/v4/spot/tickers", params={"currency_pair": pair})
-        return _gate_ticker_response_to_normalized(raw)
+        return _gate_ticker_response_to_normalized(ticker_for_symbol(raw, pair, "currency_pair"))
 
     def get_accounts(self) -> Any:
         return self._signed_request("GET", "/api/v4/spot/accounts")
@@ -283,6 +281,8 @@ class GateSpotClient(_GateBase):
     def get_spot_trades_for_order(self, *, order_id: str, currency_pair: str, details=None) -> Tuple[float, str]:
         try:
             rows = self._order_trade_rows('/api/v4/spot/my_trades', {'currency_pair': currency_pair, 'order_id': str(order_id)})
+        except ExchangeRateLimitError:
+            raise
         except Exception:
             return 0.0, ''
         fees = {}
@@ -333,6 +333,9 @@ class GateSpotClient(_GateBase):
                         currency_pair=str(last.get("currency_pair") or to_gate_currency_pair(symbol)),
                         details=fees_by_ccy,
                     )
+                except ExchangeRateLimitError:
+                    timed_out = True
+                    mt_fee, mt_ccy = 0.0, ""
                 except Exception:
                     mt_fee, mt_ccy = 0.0, ""
                 if mt_ccy:
@@ -380,6 +383,11 @@ class GateStockClient(_GateBase):
         self._seed_product_meta = dict(product_meta or {})
         self._symbol_detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._symbol_detail_cache_ttl_sec = 30.0
+
+    @staticmethod
+    def _stock_client_id(value: str) -> str:
+        key = str(value)
+        return key if len(key) <= 30 else "qd" + hashlib.sha256(key.encode()).hexdigest()[:28]
 
     @staticmethod
     def _symbol(symbol: str) -> str:
@@ -532,7 +540,7 @@ class GateStockClient(_GateBase):
             "time_in_force": "day",
         }
         if client_order_id:
-            body["client_order_id"] = str(client_order_id)[:64]
+            body["client_order_id"] = self._stock_client_id(client_order_id)
         raw = self._signed_request("POST", "/api/v4/stock/orders", json_body=body)
         data = raw.get("data") if isinstance(raw, dict) else None
         order_id = str(data.get("id") or data.get("order_id") or "") if isinstance(data, dict) else ""
@@ -571,7 +579,7 @@ class GateStockClient(_GateBase):
             "price": _gate_decimal_text(limit_price),
         }
         if client_order_id:
-            body["client_order_id"] = str(client_order_id)[:64]
+            body["client_order_id"] = self._stock_client_id(client_order_id)
         raw = self._signed_request("POST", "/api/v4/stock/orders", json_body=body)
         data = raw.get("data") if isinstance(raw, dict) else None
         order_id = str(data.get("id") or data.get("order_id") or "") if isinstance(data, dict) else ""
@@ -711,8 +719,9 @@ class GateUsdtFuturesClient(_GateBase):
     def get_ticker(self, *, symbol: str) -> Dict[str, Any]:
         contract = to_gate_currency_pair(symbol)
         raw = self._public_request("GET", "/api/v4/futures/usdt/tickers", params={"contract": contract})
-        return _gate_ticker_response_to_normalized(raw)
+        return _gate_ticker_response_to_normalized(ticker_for_symbol(raw, contract, "contract"))
 
+    @public_spec("name")
     def get_contract(self, *, contract: str) -> Dict[str, Any]:
         """Fetch contract metadata with ``X-Gate-Size-Decimal: 1`` to get accurate string-typed size fields."""
         c = str(contract or "").strip()
@@ -1090,6 +1099,8 @@ class GateUsdtFuturesClient(_GateBase):
             return 0.0, ""
         try:
             resp = self._order_trade_rows('/api/v4/futures/usdt/my_trades', {'contract': c, 'order': oid})
+        except ExchangeRateLimitError:
+            raise
         except Exception:
             return 0.0, ''
         total = 0.0
@@ -1157,6 +1168,9 @@ class GateUsdtFuturesClient(_GateBase):
                         order_id=str(order_id),
                         contract=str(contract),
                     )
+                except ExchangeRateLimitError:
+                    timed_out = True
+                    mt_fee, mt_ccy = 0.0, ""
                 except Exception:
                     mt_fee, mt_ccy = 0.0, ""
                 if mt_ccy:

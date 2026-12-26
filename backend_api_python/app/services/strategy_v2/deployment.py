@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from app.services.script_source import get_script_source_service
+from app.services.strategy_v2.entry_review import filter_enabled
 from app.services.live_trading.capabilities import (
     supported_crypto_exchange_ids,
     supports_equity_product,
@@ -114,6 +116,38 @@ class StrategyV2DeploymentService:
             execution_mode=execution_mode,
         )
 
+        unavailable_lot_symbols = []
+        if execution_mode == "live" and exchange_id == "forthright":
+            from app.services.exchange_execution import resolve_exchange_config
+            from app.services.live_trading.factory import create_client
+
+            account_config = resolve_exchange_config(
+                {"credential_id": credential_id, "exchange_id": exchange_id}, user_id=user_id,
+            )
+            client = None
+            try:
+                client = create_client(account_config)
+                instruments = live_instruments if live_instruments is not None else (
+                    manifest.metadata().get("universe") or {}
+                ).get("instruments", [])
+                unavailable_lot_symbols = self._validate_broker_instruments(client, instruments)
+                if manifest.markets == ("Futures",):
+                    quote_currency = account_config.get("currency", "USD")
+            except (ValueError, RuntimeError, ConnectionError) as exc:
+                if not str(exc).startswith("brokerAccounts."):
+                    stage = "instruments" if client is not None else "membership"
+                    logging.getLogger(__name__).warning(
+                        "Forthright deployment preflight failed: stage=%s error=%s",
+                        stage, type(exc).__name__,
+                    )
+                key = str(exc) if str(exc).startswith("brokerAccounts.") else "brokerAccounts.snapshotConnectionFailed"
+                if str(exc) == "Forthright API error 429":
+                    key = "brokerAccounts.forthright.serviceUnavailable"
+                raise StrategyV2ContractError(key) from exc
+            finally:
+                if client is not None:
+                    client.disconnect()
+
         leverage_enabled = bool(payload.get("leverageEnabled"))
         leverage = float(payload.get("leverage") or 1)
         if leverage_enabled and not self._supports_contract_leverage(manifest.metadata()):
@@ -139,7 +173,7 @@ class StrategyV2DeploymentService:
             raise StrategyV2ContractError("strategyV2.directionModeMismatch")
         direction_mode = manifest.direction_mode or requested_direction_mode
         manifest_market_type = self._manifest_market_type(manifest.metadata())
-        if execution_mode == "live" and manifest_market_type == "swap" and not direction_mode:
+        if execution_mode == "live" and (manifest_market_type == "swap" or "Futures" in manifest.markets) and not direction_mode:
             raise StrategyV2ContractError("strategyV2.directionModeRequired")
         position_side = direction_mode_position_side(direction_mode)
         notification_config = {
@@ -317,7 +351,7 @@ class StrategyV2DeploymentService:
             "position_side": position_side,
             "instrument_products": instrument_products,
             "quote_currency": quote_currency,
-            "ai_decision_filter": bool(payload.get("aiDecisionFilter")),
+            "ai_decision_filter": filter_enabled(payload.get("aiDecisionFilter")),
         })
         market_category = manifest.markets[0] if len(manifest.markets) == 1 else "Mixed"
         exchange_config = {"credential_id": credential_id, "exchange_id": exchange_id} if credential_id else {}
@@ -339,6 +373,17 @@ class StrategyV2DeploymentService:
                 source_version_id,
             )
             if strategy_id:
+                from app.services.strategy_runtime.bindings import account_in_use
+
+                cur.execute("SELECT exchange_config, execution_mode FROM qd_strategies_trading "
+                            "WHERE id = %s AND user_id = %s FOR UPDATE", (int(strategy_id), int(user_id)))
+                previous = cur.fetchone() or {}
+                config = previous.get("exchange_config") or {}
+                old_id = int(config.get("credential_id") or config.get("credentials_id") or 0)
+                if (previous.get("execution_mode") == "live" and
+                        (execution_mode != "live" or old_id != credential_id) and
+                        account_in_use(cur, user_id, old_id, strategy_id=int(strategy_id))):
+                    raise StrategyV2ContractError("runTools.accountInUse")
                 cur.execute(
                     """
                     UPDATE qd_strategies_trading
@@ -367,7 +412,30 @@ class StrategyV2DeploymentService:
                 deployment_id = int(cur.lastrowid or 0)
             db.commit()
             cur.close()
+        if unavailable_lot_symbols:
+            from app.utils.strategy_runtime_logs import append_strategy_log
+
+            append_strategy_log(
+                deployment_id, "warning",
+                "brokerAccounts.forthright.lotUnavailable:"
+                f"symbols={','.join(unavailable_lot_symbols)}",
+            )
         return deployment_id
+
+    @staticmethod
+    def _validate_broker_instruments(client, instruments):
+        unavailable = []
+        for instrument in instruments:
+            try:
+                client.validate_instrument(instrument["symbol"], instrument["market"])
+            except ValueError as exc:
+                if (len(instruments) <= 1 or instrument["market"] != "HKStock"
+                        or str(exc) != "brokerAccounts.forthright.lotUnavailable"):
+                    raise
+                unavailable.append(instrument["symbol"])
+        if unavailable and len(unavailable) == len(instruments):
+            raise ValueError("brokerAccounts.forthright.lotUnavailable")
+        return unavailable
 
     @staticmethod
     def _object(value: Any) -> dict[str, Any]:
@@ -448,9 +516,9 @@ class StrategyV2DeploymentService:
         market = next(iter(market_set), "")
         if market == "Crypto" and exchange_id not in supported_crypto_exchange_ids():
             raise StrategyV2ContractError("strategyV2.cryptoCredentialRequired")
-        if market == "USStock" and exchange_id not in {"alpaca", "ibkr", "tiger", "webull"}:
+        if market == "USStock" and exchange_id not in {"alpaca", "ibkr", "tiger", "webull", "forthright"}:
             raise StrategyV2ContractError("strategyV2.stockCredentialRequired")
-        if market == "HKStock" and exchange_id != "tiger":
+        if market == "HKStock" and exchange_id not in {"tiger", "forthright"}:
             raise StrategyV2ContractError("strategyV2.stockCredentialRequired")
         if market not in {"Crypto", "USStock", "HKStock"}:
             raise StrategyV2ContractError("strategyV2.liveMarketUnsupported")

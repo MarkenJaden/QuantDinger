@@ -18,7 +18,7 @@ def expected_bar(member, frequency, now=None, frame=None):
         current = current.replace(tzinfo=timezone.utc)
     market = equity_data_market(str(member.get("market") or "Crypto"), member)
     seconds = timeframe_seconds(frequency)
-    if market in {"USStock", "HKStock"}:
+    if market in {"USStock", "HKStock", "CNStock", "AStock"}:
         if seconds == 86400:
             return equity_daily_bar_cutoff(market, current)
         if seconds == 604800:
@@ -47,13 +47,39 @@ def frame_covers_bar(frame, member, frequency, expected):
     if latest.tzinfo is not None:
         latest = latest.tz_convert("UTC").tz_localize(None)
     market = equity_data_market(str(member.get("market") or "Crypto"), member)
-    if market in {"USStock", "HKStock"} and timeframe_seconds(frequency) >= 86400:
+    if market in {"USStock", "HKStock", "CNStock", "AStock"} and timeframe_seconds(frequency) >= 86400:
         actual_day = equity_bar_session_date(latest, market)
         expected_day = equity_bar_session_date(expected, market)
         if timeframe_seconds(frequency) == 604800:
             return actual_day.isocalendar()[:2] == expected_day.isocalendar()[:2]
         return actual_day == expected_day
     return latest == expected
+
+
+def daily_pool_exclusions(bundles, candidates, ready, active, now):
+    """Keep unready candidates out of daily signals without bypassing exposure checks."""
+    markets = {item.get("market") for item in candidates}
+    if len(markets) != 1 or not markets <= {"HKStock", "USStock"} or "1d" not in bundles:
+        return frozenset()
+    market = next(iter(markets))
+    expected = expected_bar(candidates[0], "1d", now)
+    day = equity_bar_session_date(expected, market)
+    missing = set()
+    warming = set()
+    for member in candidates:
+        key = member["key"]
+        frame = bundles["1d"].get(key)
+        if frame is None or frame.empty:
+            missing.add(key)
+        elif key not in ready:
+            warming.add(key)
+        elif equity_bar_session_date(frame.index[-1], market) < day:
+            missing.add(key)
+    # Leave the normal all-symbol check in charge of exposed names and feed outages.
+    unavailable = len(warming) + len(missing)
+    if active & missing or unavailable > max(1, len(candidates) // 10) or unavailable * 2 >= len(candidates):
+        return frozenset(warming - active)
+    return frozenset((warming | missing) - active)
 
 
 def signal_bar_targets(candidates, frequency, frames, now=None):
@@ -86,3 +112,48 @@ def candles_settling(candidates, frequency, frames, now=None):
     return signal_bar_targets(candidates, frequency, frames, current) != signal_bar_targets(
         candidates, frequency, frames, current - timedelta(seconds=2)
     )
+
+
+def missing_bar_failure(bundles, candidates, primary, frequency, now=None):
+    """Attribute an incomplete bundle to the first missing instrument and interval."""
+    from app.data_sources.errors import classify_market_data_failure
+
+    current = now or datetime.now(timezone.utc)
+    missing = [
+        (member, tf) for tf, batch in bundles.items() for member in candidates
+        if not frame_is_current(batch.get(str(member["key"])), member, tf, current)
+    ]
+    member, interval = missing[0] if missing else (primary, frequency)
+    detail = ""
+    if missing:
+        frame = bundles[interval].get(str(member["key"]))
+        actual = str(frame.index[-1]) if frame is not None and not frame.empty else "none"
+        expected = expected_bar(member, interval, current, frame)
+        detail = f"; expected_open_utc={expected}, last_open={actual}"
+    return classify_market_data_failure(
+        "Incomplete K-line history: latest closed candle is not ready; "
+        + ", ".join(f"{item['key']}@{tf}" for item, tf in missing[:10]) + detail,
+        exchange_id=str(member.get("exchange_id") or ""),
+        market_type=str(member.get("market_type") or ""),
+        symbol=str(member.get("symbol") or ""), timeframe=interval,
+    )
+
+
+class BarRetry:
+    """Retry a just-closed bar promptly, then space out reads of the same gap."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.target = None
+        self.attempts = 0
+
+    def delay(self, target, poll, market):
+        if target != self.target:
+            self.reset()
+            self.target = target
+        self.attempts += 1
+        if market in {"Forex", "Futures"}:
+            return min(30.0, poll * 2 ** min(5, self.attempts - 1))
+        return min(poll, 2 ** min(5, self.attempts - 1))

@@ -17,11 +17,11 @@ logger = get_logger(__name__)
 
 
 def _safe_json_parse(val, default=None):
-    """安全解析 JSON - 处理已是 Python 对象或字符串的情况"""
+    """Parse JSON text or return the value already decoded by the database driver."""
     if val is None:
         return default
     if isinstance(val, (dict, list)):
-        return val  # 已经是 Python 对象 (PostgreSQL JSONB 自动转换)
+        return val  # The driver may already have decoded the JSONB value.
     if isinstance(val, str):
         try:
             return json.loads(val)
@@ -118,7 +118,6 @@ class AnalysisMemory:
                 cur.execute("""
                     DO $$
                     BEGIN
-                        -- 添加 user_id 列（如果不存在）
                         IF NOT EXISTS (
                             SELECT 1 FROM information_schema.columns 
                             WHERE table_name = 'qd_analysis_memory' AND column_name = 'user_id'
@@ -126,7 +125,6 @@ class AnalysisMemory:
                             ALTER TABLE qd_analysis_memory ADD COLUMN user_id INT;
                         END IF;
                         
-                        -- 添加 raw_result 列（如果不存在）
                         IF NOT EXISTS (
                             SELECT 1 FROM information_schema.columns 
                             WHERE table_name = 'qd_analysis_memory' AND column_name = 'raw_result'
@@ -346,6 +344,8 @@ class AnalysisMemory:
         Returns:
             Dict with items list and total count
         """
+        from app.professional_report.evidence_recovery import recover_report
+
         try:
             offset = (page - 1) * page_size
             
@@ -390,7 +390,7 @@ class AnalysisMemory:
                         "reasons": _safe_json_parse(row['reasons'], []),
                         "scores": _safe_json_parse(row['scores'], {}),
                         "indicators": _safe_json_parse(row['indicators_snapshot'], {}),
-                        "full_result": _safe_json_parse(row['raw_result'], None),
+                        "full_result": recover_report(_safe_json_parse(row['raw_result'], None)),
                         "status": row.get('task_status') or 'completed',
                         "error_message": row.get('task_error') or '',
                         "created_at": row['created_at'].isoformat() if row['created_at'] else None,
@@ -475,6 +475,18 @@ class AnalysisMemory:
         except Exception as e:
             logger.error(f"Failed to create pending task: {e}")
             return None
+
+    def professional_task(self, memory_id: int, user_id: int):
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("""SELECT task_status, raw_result FROM qd_analysis_memory
+                           WHERE id = %s AND user_id = %s""", (memory_id, user_id))
+            row = cur.fetchone()
+            cur.close()
+        if not row:
+            return None, {}
+        result = _safe_json_parse(row["raw_result"])
+        return row["task_status"], result if isinstance(result, dict) else {}
 
     def finalize_pending_task(self, memory_id: int, result: Dict[str, Any]) -> bool:
         """Overwrite pending record with final analysis result."""

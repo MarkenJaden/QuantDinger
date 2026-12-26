@@ -19,6 +19,7 @@ from app.services.live_trading.okx import OkxClient
 from app.services.live_trading.symbols import to_okx_spot_inst_id, to_okx_swap_inst_id
 from app.services.pending_orders.order_retry import submit_with_safe_retry
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 
 logger = get_logger(__name__)
 
@@ -340,7 +341,8 @@ def _place_grid_limit_order_once(
             quantity=qty,
             price=px,
             reduce_only=reduce_only,
-            position_side=pos_side or ("long" if sd == "buy" else "short"),
+            protect_resting_exit=reduce_only,
+            position_side=pos_side or None,
             client_order_id=coid or None,
         )
     if isinstance(client, BinanceSpotClient):
@@ -452,6 +454,7 @@ def _place_grid_limit_order_once(
     raise LiveTradingError(f"Unsupported client for grid limit: {type(client)}")
 
 
+@request_priority()
 def place_grid_limit_order(
     client: BaseRestClient,
     *,
@@ -489,6 +492,36 @@ def place_grid_limit_order(
     )
 
 
+def wire_client_order_id(client, market_type: str, client_order_id: str) -> str:
+    """Reproduce the ID used by the placement adapter without generating a new one."""
+    key = str(client_order_id or "").strip()
+    if not key:
+        return ""
+    if isinstance(client, (BinanceFuturesClient, BinanceSpotClient)):
+        return client._format_client_order_id(key)
+    if isinstance(client, HtxClient):
+        if market_type == "spot":
+            return client._format_spot_client_order_id(key)
+        if not any(c.isdigit() for c in key):
+            return ""
+        return str(client._format_swap_client_order_id(key) or "")
+    if isinstance(client, (GateSpotClient, GateUsdtFuturesClient)):
+        return client._format_text(key)
+    return key
+
+
+def grid_submission_scope(client, config: dict, market_type: str, key: str) -> dict:
+    from app.services.live_trading.leg_context import credential_id_from_exchange_config
+
+    return {
+        "exchange": str(config.get("exchange_id") or "").lower(),
+        "credential": int(credential_id_from_exchange_config(config) or 0),
+        "market": market_type,
+        "client_id": wire_client_order_id(client, market_type, key),
+    }
+
+
+@request_priority()
 def wait_grid_market_fill(
     client: BaseRestClient,
     *,
@@ -507,6 +540,12 @@ def wait_grid_market_fill(
     coid = str(client_order_id or "")
 
     try:
+        if not ex_oid and coid:
+            coid = wire_client_order_id(client, mt, coid)
+            if not coid:
+                return 0.0, 0.0
+            if isinstance(client, (GateSpotClient, GateUsdtFuturesClient)):
+                ex_oid = coid
         if isinstance(client, OkxClient):
             q = client.wait_for_fill(symbol=str(symbol), ord_id=ex_oid, cl_ord_id=coid,
                 market_type=mt, max_wait_sec=max_wait_sec)
@@ -601,6 +640,7 @@ def wait_grid_market_fill(
     return 0.0, 0.0
 
 
+@request_priority()
 def execute_grid_market_order(
     client: BaseRestClient,
     *,
@@ -713,6 +753,7 @@ def execute_grid_market_order(
     )
 
 
+@request_priority()
 def cancel_grid_order(
     client: BaseRestClient,
     *,
@@ -724,6 +765,14 @@ def cancel_grid_order(
 ) -> None:
     mt = str(market_type or "swap").strip().lower()
     ex_cfg = exchange_config if isinstance(exchange_config, dict) else {}
+    if not exchange_order_id:
+        client_order_id = wire_client_order_id(client, mt, client_order_id)
+        if not client_order_id:
+            raise LiveTradingError("Grid cancellation requires an order identifier")
+    if isinstance(client, (BinanceFuturesClient, BinanceSpotClient, HtxClient, BybitClient)):
+        client.cancel_order(symbol=str(symbol), order_id=str(exchange_order_id or ""),
+                            client_order_id="" if exchange_order_id else client_order_id)
+        return
     if isinstance(client, (GateSpotClient, GateUsdtFuturesClient)):
         lookup_id = str(exchange_order_id or "") or client._format_text(client_order_id)
         if not lookup_id:
@@ -799,7 +848,7 @@ def _extract_order_id_from_payload(data: Dict[str, Any], fallback: str = "") -> 
             continue
         row = src.get("data") if isinstance(src.get("data"), dict) else src
         if isinstance(row, dict):
-            oid = str(row.get("orderId") or row.get("order_id") or row.get("ordId") or row.get("id") or "").strip()
+            oid = str(row.get("orderId") or row.get("order_id_str") or row.get("order_id") or row.get("ordId") or row.get("id") or "").strip()
             if oid:
                 return oid
     return str(fallback or "")
@@ -959,6 +1008,7 @@ def _fetch_grid_client_order(
     return {}
 
 
+@request_priority()
 def query_grid_order_fill(
     client: BaseRestClient,
     *,
@@ -969,6 +1019,7 @@ def query_grid_order_fill(
     exchange_config: Optional[Dict[str, Any]] = None,
     details: Optional[Dict[str, Any]] = None,
     include_fill_fallback: bool = True,
+    expected_side: str = "",
 ) -> Tuple[float, float, str]:
     """
     Returns (filled_qty, avg_price, status).
@@ -976,6 +1027,11 @@ def query_grid_order_fill(
     """
     ex_cfg = exchange_config if isinstance(exchange_config, dict) else {}
     try:
+        lookup = bool(client_order_id and not exchange_order_id)
+        if lookup:
+            client_order_id = wire_client_order_id(client, str(market_type).lower(), client_order_id)
+            if not client_order_id:
+                return 0.0, 0.0, "unknown"
         data = _fetch_grid_client_order(
             client,
             symbol=str(symbol),
@@ -985,10 +1041,18 @@ def query_grid_order_fill(
             exchange_config=ex_cfg,
         )
         if isinstance(data, dict) and data:
+            if lookup:
+                from app.services.pending_orders.unresolved import verify_order_detail
+
+                raw = data.get("raw") or data
+                detail = raw.get("data", raw) if isinstance(raw, dict) else data
+                if isinstance(detail, dict):
+                    verify_order_detail(detail, {"symbol": symbol, "side": expected_side}, client_order_id)
             if details is not None:
                 details["exchange_order_id"] = _extract_order_id_from_payload(data, str(exchange_order_id or ""))
                 details["status_reported"] = any(data.get(key) not in (None, '') for key in
                     ('status_desc', 'state', 'status', 'orderStatus', 'order_status'))
+                details["rejection_reason"] = str(data.get("rejectReason") or data.get("reject_reason") or "")
             filled, avg, status = parse_grid_order_fill(
                 client,
                 symbol=str(symbol),

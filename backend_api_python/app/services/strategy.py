@@ -109,7 +109,9 @@ class StrategyService:
         row = self.get_strategy(strategy_id)
         return str((row or {}).get("strategy_type") or "")
 
-    def update_strategy_status(self, strategy_id: int, status: str, user_id: int | None = None) -> bool:
+    def update_strategy_status(
+        self, strategy_id: int, status: str, user_id: int | None = None, *, expected_deployment: dict | None = None,
+    ) -> bool:
         if status not in {"running", "stopped"}:
             raise ValueError("strategyV2.invalidStatus")
         with get_db_connection() as db:
@@ -119,6 +121,12 @@ class StrategyService:
             if user_id is not None:
                 where += " AND user_id = ?"
                 lookup_values.append(int(user_id))
+            if expected_deployment is not None:
+                # Recheck the exact revision authorized by the Agent before taking the row lock.
+                where += " AND execution_mode = ? AND updated_at = ? AND status = ?"
+                lookup_values.extend((
+                    expected_deployment["execution_mode"], expected_deployment["updated_at"], "stopped",
+                ))
             if status == "stopped":
                 cur.execute(
                     f"UPDATE qd_strategies_trading SET status=?, updated_at=NOW() WHERE {where}",
@@ -138,7 +146,7 @@ class StrategyService:
                 return str(current.get("status") or "") == status
             cur.execute(
                 f"""
-                SELECT id, user_id, status, desired_runtime_epoch
+                SELECT id, user_id, status, desired_runtime_epoch, execution_mode, exchange_config
                 FROM qd_strategies_trading
                 WHERE {where}
                 FOR UPDATE
@@ -149,6 +157,15 @@ class StrategyService:
             if not strategy:
                 cur.close()
                 return False
+            if strategy.get("execution_mode") == "live":
+                from app.services.strategy_runtime.bindings import lock_account
+
+                config = strategy.get("exchange_config") or {}
+                credential = config.get("credential_id") or config.get("credentials_id")
+                if (credential and not lock_account(cur, strategy["user_id"], credential)) or (
+                    not credential and not config.get("exchange_id")
+                ):
+                    raise ValueError("strategyV2.credentialRequired")
             current_status = str(strategy.get("status") or "")
             if current_status != "running":
                 owner_id = int(strategy["user_id"])
@@ -269,6 +286,8 @@ class StrategyService:
 
         changes = self._deployment_payload(payload)
         existing_config = existing.get("trading_config") or {}
+        if existing_config.get("ai_investment"):
+            raise ValueError("strategyV2.runtimeConfigInvalid")
         existing_risk = existing_config.get("deployment_risk") or {}
         existing_notifications = existing.get("notification_config") or {}
         existing_targets = existing_notifications.get("targets") or {}
@@ -337,10 +356,12 @@ class StrategyService:
             cur = db.cursor()
             try:
                 cur.execute(
-                    f"SELECT id FROM qd_strategies_trading WHERE {where} FOR UPDATE",
+                    f"""SELECT id, user_id, source_version_id, trading_config->'ai_investment' AS investment
+                        FROM qd_strategies_trading WHERE {where} FOR UPDATE""",
                     tuple(values),
                 )
-                if not cur.fetchone():
+                strategy = cur.fetchone()
+                if not strategy:
                     db.rollback()
                     return False
 
@@ -389,9 +410,19 @@ class StrategyService:
                 if cur.fetchone():
                     raise StrategyDeleteBlocked()
 
+                if strategy.get("investment"):
+                    cur.execute("""SELECT 1 FROM qd_strategy_positions WHERE strategy_id = ?
+                                   AND position_state = 'open' AND size <> 0
+                                   UNION ALL SELECT 1 FROM pending_orders WHERE strategy_id = ?
+                                   AND status NOT IN ('filled','cancelled','canceled','rejected','failed','expired')
+                                   LIMIT 1""", (strategy_id, strategy_id))
+                    if cur.fetchone():
+                        raise StrategyDeleteBlocked()
                 self._cleanup_strategy_references(cur, int(strategy_id))
                 cur.execute(f"DELETE FROM qd_strategies_trading WHERE {where}", tuple(values))
                 changed = int(cur.rowcount or 0)
+                if changed and strategy.get("investment") and strategy.get("source_version_id"):
+                    self._remove_manager_source(cur, strategy)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -399,6 +430,24 @@ class StrategyService:
             finally:
                 cur.close()
         return changed > 0
+
+    @staticmethod
+    def _remove_manager_source(cur, strategy):
+        # Only the untouched private template belonging exclusively to this deployment.
+        cur.execute("""
+            DELETE FROM qd_script_sources s USING qd_script_source_versions v
+            WHERE v.id = ? AND s.id = v.source_id AND s.user_id = ? AND v.user_id = s.user_id
+              AND s.template_key = 'ai_investment' AND v.template_key = s.template_key
+              AND s.visibility = 'private' AND s.code = v.code AND s.name = v.name
+              AND NOT EXISTS (SELECT 1 FROM qd_script_source_versions newer
+                              WHERE newer.source_id = s.id AND newer.version_no > v.version_no)
+              AND NOT EXISTS (SELECT 1 FROM qd_strategies_trading t JOIN qd_script_source_versions other
+                              ON t.source_version_id = other.id WHERE other.source_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM qd_script_sources copy WHERE copy.source_script_source_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM qd_indicator_codes i WHERE i.source_script_source_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM qd_portfolio_deployments p WHERE p.source_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM qd_backtest_runs b WHERE b.source_id = s.id)
+        """, (strategy["source_version_id"], strategy["user_id"]))
 
     @staticmethod
     def _cleanup_strategy_references(cur, strategy_id: int) -> None:
@@ -485,7 +534,7 @@ class StrategyService:
         from app.services.live_trading.factory import create_client
 
         resolved = resolve_exchange_config(exchange_config, user_id=user_id)
-        client = create_client(resolved, market_type=str(resolved.get("market_type") or "swap"))
+        client = create_client(resolved, market_type=str(resolved.get("market_type") or "swap"), user_id=user_id)
         markets = client.get_markets() if hasattr(client, "get_markets") else []
         return {"success": True, "data": markets}
 
@@ -496,13 +545,14 @@ class StrategyService:
 
             reject_inline_strategy_secrets(exchange_config)
             resolved = resolve_exchange_config(exchange_config, user_id=user_id)
-            client = create_client(resolved, market_type=str(resolved.get("market_type") or "swap"))
+            client = create_client(resolved, market_type=str(resolved.get("market_type") or "swap"), user_id=user_id)
             data = client.get_account_summary() if hasattr(client, "get_account_summary") else {}
             if not isinstance(data, dict) or data.get("success") is False:
                 return {"success": False, "message": "strategyV2.connectionFailed", "data": data}
             return {"success": True, "message": "strategyV2.connectionOk", "data": data}
         except Exception as exc:
-            return {"success": False, "message": str(exc), "data": None}
+            logger.warning('Strategy exchange connection failed (%s)', type(exc).__name__)
+            return {"success": False, "message": "strategyV2.connectionFailed", "data": None}
 
     def _batch_status(self, strategy_ids: List[int], status: str, user_id: int | None) -> Dict[str, Any]:
         success_ids: list[int] = []

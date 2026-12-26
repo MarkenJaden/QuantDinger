@@ -1,20 +1,11 @@
-"""
-市场数据采集服务 - AI分析专用
+"""Collect market data for AI analysis.
 
-设计理念：
-1. 数据为王 - 先把数据获取做好、做稳定
-2. 统一数据源 - 完全复用 DataSourceFactory 和 kline_service
-3. 复用全球金融板块 - 宏观数据、情绪数据复用 global_market.py 的缓存
-4. 快速稳定 - 不依赖慢速外部服务（如Jina Reader）
-
-数据源映射：
-- 价格/K线: DataSourceFactory (已验证，与K线模块、自选列表一致)
-- 宏观数据: 复用 global_market.py (VIX, DXY, TNX, Fear&Greed等，带缓存)
-- 新闻: Finnhub API (结构化数据，无需深度阅读)
-- 基本面: Finnhub (美股) / 固定描述 (加密)
+Use the same quote and bar providers as the watchlist and charts.
+Reuse global market caches for macroeconomic data and sentiment.
 """
 
 import copy
+import math
 import os
 import re
 import tempfile
@@ -27,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 import yfinance as yf
 import pandas as pd
 import requests
+from app.utils.binance_request_guard import guarded_binance_request
 
 from app.data_sources import DataSourceFactory
 from app.services.kline import KlineService
@@ -47,16 +39,10 @@ class NonBlockingThreadPoolExecutor(ThreadPoolExecutor):
 
 
 class MarketDataCollector:
-    """
-    市场数据采集器
-    
-    职责：为AI分析提供完整、准确、及时的市场数据
-    
-    数据层次：
-    1. 核心数据 (必须成功): 价格、K线
-    2. 分析数据 (增强): 技术指标、基本面
-    3. 宏观数据 (可选): 复用 global_market.py (VIX, DXY, TNX, Fear&Greed等)
-    4. 情绪数据 (可选): 新闻、市场情绪
+    """Collect prices and bars for analysis.
+
+    Add technical indicators, fundamentals, macroeconomic data and news
+    when available.
     """
     
     def __init__(self):
@@ -91,7 +77,7 @@ class MarketDataCollector:
             logger.debug("Unable to configure yfinance cache at %s: %s", cache_dir, exc)
     
     def _init_clients(self):
-        """初始化外部API客户端"""
+        """Initialize external API clients."""
         # Finnhub
         finnhub_key = APIKeys.FINNHUB_API_KEY
         if finnhub_key:
@@ -117,19 +103,10 @@ class MarketDataCollector:
         include_news: bool = True,
         timeout: int = 30
     ) -> Dict[str, Any]:
-        """
-        采集所有市场数据
-        
-        Args:
-            market: 市场类型 (USStock, Crypto, Forex, Futures)
-            symbol: 标的代码
-            timeframe: K线周期
-            include_macro: 是否包含宏观数据
-            include_news: 是否包含新闻
-            timeout: 总超时时间(秒)
-            
-        Returns:
-            完整的市场数据字典
+        """Collect data for a market, symbol and timeframe within a timeout in seconds.
+
+        Use include_macro and include_news to control optional requests.
+        Return the collected data as a dictionary.
         """
         start_time = time.time()
         
@@ -374,11 +351,9 @@ class MarketDataCollector:
     
     
     def _get_price(self, market: str, symbol: str) -> Optional[Dict[str, Any]]:
-        """
-        获取实时价格 - 使用 kline_service (与自选列表一致)
-        """
+        """Fetch the latest quote using the watchlist's price service."""
         try:
-            price_data = self.kline_service.get_realtime_price(market, symbol, force_refresh=True)
+            price_data = self.kline_service.get_realtime_price(market, symbol)
             if price_data and price_data.get('price', 0) > 0:
                 def safe_float(val, default=0.0):
                     if val is None:
@@ -397,6 +372,8 @@ class MarketDataCollector:
                     "low": safe_float(price_data.get('low'), price),
                     "open": safe_float(price_data.get('open'), price),
                     "previousClose": safe_float(price_data.get('previousClose'), price),
+                    "timestamp": price_data.get("timestamp"),
+                    "stale": bool(price_data.get("stale")),
                     "source": price_data.get('source', 'unknown')
                 }
         except Exception as e:
@@ -421,7 +398,7 @@ class MarketDataCollector:
                         "low": float(latest.get('low', price)),
                         "open": float(latest.get('open', price)),
                         "previousClose": prev_close,
-                        "source": "kline_fallback"
+                        "timestamp": latest.get("time"), "source": "kline_fallback"
                     }
         except Exception as e:
             logger.warning(f"K-line fallback price fetch also failed for {market}:{symbol}: {e}")
@@ -431,9 +408,7 @@ class MarketDataCollector:
     def _get_kline(
         self, market: str, symbol: str, timeframe: str, limit: int = 60
     ) -> Optional[List[Dict[str, Any]]]:
-        """
-        获取K线数据 - 使用 DataSourceFactory (与K线模块一致)
-        """
+        """Fetch bars through the shared market data factory."""
         try:
             klines = DataSourceFactory.get_kline(market, symbol, timeframe, limit)
             if klines and len(klines) > 0:
@@ -858,6 +833,7 @@ class MarketDataCollector:
             )
             return
 
+        result['quote_currency'] = info.get('currency') or ('HKD' if is_hk else 'CNY')
         field_metadata = result.get("field_metadata")
         if not isinstance(field_metadata, dict):
             field_metadata = {}
@@ -1111,6 +1087,7 @@ class MarketDataCollector:
                 info = {}
             else:
                 source_parts.append("yfinance")
+                result['quote_currency'] = info.get('currency') or 'USD'
                 set_metric('pe_ratio', info.get('trailingPE') or info.get('forwardPE'), source="yfinance", unit="multiple", period_type="ttm")
                 set_metric('pb_ratio', info.get('priceToBook'), source="yfinance", unit="multiple", period_type="current")
                 set_metric('market_cap', info.get('marketCap'), source="yfinance", unit="currency", period_type="current")
@@ -1188,10 +1165,9 @@ class MarketDataCollector:
         ticker=None,
         currency: str = "USD",
     ) -> Optional[Dict[str, Any]]:
-        """
-        获取财务报表数据（资产负债表、利润表、现金流量表）
-        
-        使用 yfinance 获取，明确区分最新季报、TTM 与最新年报。
+        """Fetch balance sheets, income statements and cash flow statements.
+
+        Keep the latest quarter, trailing twelve months and annual data separate.
         """
         def pick(frame: pd.DataFrame, names: tuple, column) -> Optional[float]:
             if frame is None or frame.empty or column is None:
@@ -1240,6 +1216,8 @@ class MarketDataCollector:
             return sum(clean) if len(clean) == count else None
 
         balance_fields = {
+            "cash_and_equivalents": ("Cash And Cash Equivalents", "Cash"),
+            "inventory": ("Inventory",),
             "total_assets": ("Total Assets",),
             "total_liabilities": ("Total Liabilities Net Minority Interest", "Total Liab"),
             "total_equity": ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"),
@@ -1249,6 +1227,7 @@ class MarketDataCollector:
             "current_liabilities": ("Current Liabilities", "Total Current Liabilities"),
         }
         income_fields = {
+            "ebitda": ("EBITDA",),
             "total_revenue": ("Total Revenue", "Revenue", "Net Sales"),
             "gross_profit": ("Gross Profit",),
             "operating_income": ("Operating Income",),
@@ -1256,7 +1235,7 @@ class MarketDataCollector:
             "eps": ("Diluted EPS", "Basic EPS"),
         }
         cash_flow_fields = {
-            "operating_cash_flow": ("Operating Cash Flow", "Total Cash From Operating Activities"),
+            "operating_cash_flow": ("Operating Cash Flow", "Total Cash From Operating Activities", "Cash Flowsfromusedin Operating Activities Direct"),
             "capital_expenditure": ("Capital Expenditure", "Capital Expenditures"),
             "financing_cash_flow": ("Financing Cash Flow", "Total Cash From Financing Activities"),
             "free_cash_flow": ("Free Cash Flow",),
@@ -1390,11 +1369,9 @@ class MarketDataCollector:
             return None
     
     def _get_earnings_data(self, symbol: str, *, ticker=None) -> Optional[Dict[str, Any]]:
-        """
-        获取盈利报告数据（Earnings）
+        """Derive historical quarterly earnings from quarterly income statements.
 
-        使用 quarterly_income_stmt 替代已弃用的 Ticker.earnings / quarterly_earnings，
-        历史季度摘要从利润表推导；盈利日历仍用 ticker.calendar（若可用）。
+        Use ticker.calendar for upcoming earnings dates when available.
         """
         def _pick_float(stmt: pd.DataFrame, row_names: tuple, col) -> Optional[float]:
             for name in row_names:
@@ -1474,36 +1451,36 @@ class MarketDataCollector:
             return None
     
     def _get_crypto_info(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """加密货币信息 (固定描述为主)"""
+        """Return descriptive metadata for a cryptocurrency."""
         crypto_info = {
             'BTC': {
                 'name': 'Bitcoin',
-                'description': '比特币，数字黄金，市值第一的加密货币，作为价值存储和避险资产',
+                'description': 'Bitcoin is a decentralized digital currency.',
                 'category': 'Store of Value',
             },
             'ETH': {
                 'name': 'Ethereum',
-                'description': '以太坊，智能合约平台，DeFi和NFT生态的基础设施',
+                'description': 'Ethereum supports smart contracts, decentralized finance and NFTs.',
                 'category': 'Smart Contract Platform',
             },
             'BNB': {
                 'name': 'Binance Coin',
-                'description': '币安币，全球最大交易所的平台代币',
+                'description': 'BNB is the native token of the BNB Chain ecosystem.',
                 'category': 'Exchange Token',
             },
             'SOL': {
                 'name': 'Solana',
-                'description': '高性能公链，主打高TPS和低Gas费',
+                'description': 'Solana focuses on high transaction throughput and low fees.',
                 'category': 'Smart Contract Platform',
             },
             'XRP': {
                 'name': 'Ripple',
-                'description': '瑞波币，专注跨境支付解决方案',
+                'description': 'XRP is used for payments, including cross-border transfers.',
                 'category': 'Payment',
             },
             'DOGE': {
                 'name': 'Dogecoin',
-                'description': '狗狗币，Meme币代表，社区驱动',
+                'description': 'Dogecoin is a community-driven meme cryptocurrency.',
                 'category': 'Meme',
             },
         }
@@ -1516,12 +1493,12 @@ class MarketDataCollector:
         
         return {
             'name': base,
-            'description': f'{base} 是一种加密货币',
+            'description': f'{base} is a cryptocurrency.',
             'category': 'Unknown',
         }
 
     def _get_crypto_factors(self, symbol: str, price_data: Dict[str, Any], kline_data: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """采集加密货币专属交易大数据因子。"""
+        """Collect crypto-specific trading factors."""
         base_symbol = self._normalize_crypto_base_symbol(symbol)
         if not base_symbol:
             return {}
@@ -1804,72 +1781,32 @@ class MarketDataCollector:
             "field_metadata": {},
         }
 
-        payload = self._coinglass_get("/api/futures/fundingRate/exchange-list", {"symbol": symbol}, ttl_sec=90)
-        latest = self._pick_latest_item(payload)
-        result["funding_rate"] = self._pick_number(latest or payload, "oi_weighted_funding_rate", "funding_rate", "fundingRate")
+        # Use one symbol-matched summary. Exchange-list responses mix multiple coins or venues.
+        payload = self._coinglass_get("/api/futures/coins-markets", {"symbol_list": symbol}, ttl_sec=90)
+        row = next((item for item in self._extract_latest_items(payload)
+                    if str(item.get("symbol") or "").upper() == symbol.upper()), {})
+        for key, field, unit in (
+            ("funding_rate", "avg_funding_rate_by_oi", "percent"),
+            ("open_interest", "open_interest_usd", "usd"),
+            ("open_interest_change_24h", "open_interest_change_percent_24h", "percent"),
+            ("taker_buy_sell_ratio_24h", "long_short_ratio_24h", "ratio"),
+            ("long_liq_usd", "long_liquidation_usd_24h", "usd"),
+            ("short_liq_usd", "short_liquidation_usd_24h", "usd"),
+        ):
+            value = self._safe_num(row.get(field))
+            if value is None or not math.isfinite(value) or (unit != "percent" and value < 0):
+                continue
+            result[key] = value
+            result["source"] = "coinglass"
+            result["field_metadata"][key] = {
+                "unit": unit, "provider": "coinglass", "venue": "aggregate",
+                "product_type": "perpetual" if key == "funding_rate" else "futures",
+                "source_field": field,
+            }
+            if unit == "usd":
+                result["field_metadata"][key]["currency"] = "USD"
         if result["funding_rate"] is not None:
-            result["source"] = "coinglass"
             result["funding_rate_decimal"] = result["funding_rate"] / 100.0
-            result["field_metadata"]["funding_rate"] = {
-                "unit": "percent",
-                "provider": "coinglass",
-                "venue": "aggregate",
-                "product_type": "perpetual",
-            }
-
-        payload = self._coinglass_get("/api/futures/open-interest/exchange-list", {"symbol": symbol}, ttl_sec=90)
-        latest = self._pick_latest_item(payload)
-        result["open_interest"] = self._pick_number(
-            latest or payload,
-            "open_interest_usd",
-            "openInterestUsd",
-            "open_interest",
-            "openInterest",
-        )
-        result["open_interest_change_24h"] = self._pick_number(
-            latest or payload,
-            "open_interest_change_percent_24h",
-            "openInterestCh24h",
-            "openInterestChangePercent24h",
-            "open_interest_change_24h",
-        )
-        if result["open_interest"] is not None:
-            result["source"] = "coinglass"
-            result["field_metadata"]["open_interest"] = {
-                "unit": "usd",
-                "currency": "USD",
-                "provider": "coinglass",
-                "venue": "aggregate",
-                "product_type": "perpetual",
-            }
-        if result["open_interest_change_24h"] is not None:
-            result["field_metadata"]["open_interest_change_24h"] = {
-                "unit": "percent",
-                "provider": "coinglass",
-                "venue": "aggregate",
-                "product_type": "perpetual",
-            }
-
-        payload = self._coinglass_get(
-            "/api/futures/global-long-short-account-ratio/history",
-            {"symbol": symbol, "interval": "1d", "limit": 1},
-            ttl_sec=120,
-        )
-        latest = self._pick_latest_item(payload)
-        result["long_short_ratio"] = self._pick_number(
-            latest or payload,
-            "long_short_ratio",
-            "longShortRatio",
-            "global_account_long_short_ratio",
-        )
-        if result["long_short_ratio"] is not None:
-            result["source"] = "coinglass"
-            result["field_metadata"]["long_short_ratio"] = {
-                "unit": "ratio",
-                "provider": "coinglass",
-                "venue": "aggregate",
-                "product_type": "perpetual",
-            }
 
         # Never fill individual fields from unrelated venues.  A funding rate
         # from one exchange and OI from another is not a coherent snapshot.
@@ -1918,17 +1855,16 @@ class MarketDataCollector:
             "long_short_ratio": None, "source": "", "field_metadata": {},
         }
         try:
-            contract_response = requests.get(
+            contract_response = guarded_binance_request(requests.get,
                 f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{contract}",
                 headers={"Accept": "application/json"},
                 timeout=6,
             )
             contract_response.raise_for_status()
             contract_payload = contract_response.json() or {}
-            decimal_rate = self._safe_num(
-                contract_payload.get("funding_rate")
-                or contract_payload.get("funding_rate_indicative")
-            )
+            decimal_rate = self._safe_num(contract_payload.get("funding_rate"))
+            if decimal_rate is None:
+                decimal_rate = self._safe_num(contract_payload.get("funding_rate_indicative"))
             if decimal_rate is not None:
                 result["funding_rate_decimal"] = decimal_rate
                 result["funding_rate"] = decimal_rate * 100.0
@@ -1941,7 +1877,7 @@ class MarketDataCollector:
             logger.debug("Gate public funding failed for %s: %s", contract, exc)
 
         try:
-            stats_response = requests.get(
+            stats_response = guarded_binance_request(requests.get,
                 "https://api.gateio.ws/api/v4/futures/usdt/contract_stats",
                 params={"contract": contract, "interval": "1d", "limit": 2},
                 headers={"Accept": "application/json"},
@@ -1950,7 +1886,17 @@ class MarketDataCollector:
             stats_response.raise_for_status()
             stats = stats_response.json() or []
             if stats:
+                stats = sorted(stats, key=lambda item: int(item.get("time") or 0))
                 latest = stats[-1]
+                result["stats_time"] = latest.get("time")
+                for field in ("long_liq_usd", "short_liq_usd"):
+                    amount = self._safe_num(latest.get(field))
+                    if amount is not None and amount >= 0:
+                        result[field] = amount
+                        result["field_metadata"][field] = {
+                            "unit": "usd", "provider": "gate_public", "venue": "gate",
+                            "product_type": "perpetual", "interval": "1d",
+                        }
                 result["open_interest"] = self._safe_num(latest.get("open_interest_usd"))
                 result["long_short_ratio"] = self._safe_num(latest.get("lsr_account"))
                 if len(stats) >= 2:
@@ -1989,7 +1935,7 @@ class MarketDataCollector:
             "long_short_ratio": None, "source": "", "field_metadata": {},
         }
         try:
-            funding_response = requests.get(
+            funding_response = guarded_binance_request(requests.get,
                 "https://www.okx.com/api/v5/public/funding-rate-history",
                 params={"instId": instrument, "limit": 2},
                 timeout=6,
@@ -2009,7 +1955,7 @@ class MarketDataCollector:
         except Exception as exc:
             logger.debug("OKX public funding failed for %s: %s", instrument, exc)
         try:
-            oi_response = requests.get(
+            oi_response = guarded_binance_request(requests.get,
                 "https://www.okx.com/api/v5/public/open-interest",
                 params={"instType": "SWAP", "instId": instrument},
                 timeout=6,
@@ -2055,7 +2001,7 @@ class MarketDataCollector:
 
         fallback = {"field_metadata": {}}
         try:
-            funding_resp = requests.get(
+            funding_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/fapi/v1/fundingRate",
                 params={"symbol": pair, "limit": 1},
                 timeout=8,
@@ -2078,7 +2024,7 @@ class MarketDataCollector:
             logger.debug(f"Binance funding fallback failed for {pair}: {e}")
 
         try:
-            oi_resp = requests.get(
+            oi_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/futures/data/openInterestHist",
                 params={"symbol": pair, "period": "1d", "limit": 2},
                 timeout=8,
@@ -2110,7 +2056,7 @@ class MarketDataCollector:
             logger.debug(f"Binance open interest fallback failed for {pair}: {e}")
 
         try:
-            ratio_resp = requests.get(
+            ratio_resp = guarded_binance_request(requests.get,
                 "https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
                 params={"symbol": pair, "period": "1d", "limit": 1},
                 timeout=8,
@@ -2282,25 +2228,27 @@ class MarketDataCollector:
     ) -> str:
         parts: List[str] = []
         if open_interest_change_24h is not None:
-            parts.append(f"OI {'上升' if open_interest_change_24h >= 0 else '回落'} {abs(open_interest_change_24h):.1f}%")
-        if funding_rate is not None:
-            parts.append(f"资金费率{'偏正' if funding_rate >= 0 else '偏负'}")
-        if exchange_netflow is not None:
-            parts.append("交易所净流出" if exchange_netflow < 0 else "交易所净流入")
-        if stablecoin_netflow is not None:
-            parts.append("稳定币净流入增强" if stablecoin_netflow > 0 else "稳定币净流出")
+            parts.append(f"Open interest change {open_interest_change_24h:+.1f}%")
+        if funding_rate == 0:
+            parts.append("Funding rate zero")
+        elif funding_rate is not None:
+            parts.append("Positive funding rate" if funding_rate > 0 else "Negative funding rate")
+        for name, value in (("Exchange", exchange_netflow), ("Stablecoin", stablecoin_netflow)):
+            if value == 0:
+                parts.append(f"{name} net flow is zero")
+            elif value is not None:
+                parts.append(f"{name} net inflow" if value > 0 else f"{name} net outflow")
         if volume_change_24h is not None:
-            parts.append(f"成交活跃度{'放大' if volume_change_24h > 0 else '回落'}")
-        direction = signals.get("derivatives_bias", "neutral")
-        flow = signals.get("flow_bias", "neutral")
+            parts.append(f"Volume change {volume_change_24h:+.1f}%")
+        biases = (signals.get("derivatives_bias"), signals.get("flow_bias"))
         squeeze = signals.get("squeeze_risk", "low")
-        outlook = "偏多" if direction == "bullish" or flow == "bullish" else ("偏空" if direction == "bearish" or flow == "bearish" else "中性")
-        risk_text = {"high": "拥挤风险高", "medium": "拥挤度抬升", "low": "拥挤风险低"}.get(squeeze, "风险未知")
-        base = "、".join(parts[:4]) if parts else "链上与衍生品数据有限"
-        return f"{base}，整体{outlook}，{risk_text}"
+        outlook = next((bias for bias in ("bullish", "bearish") if bias in biases), "neutral")
+        risk_text = {"high": "high", "medium": "moderate", "low": "low"}.get(squeeze, "unknown")
+        base = ", ".join(parts[:4]) if parts else "Limited on-chain and derivatives data"
+        return f"{base}. Overall bias is {outlook}. Crowding risk is {risk_text}."
     
     def _get_company(self, market: str, symbol: str) -> Optional[Dict[str, Any]]:
-        """获取公司信息"""
+        """Fetch the company profile."""
         try:
             if market == 'USStock' and self._finnhub_client:
                 profile = self._finnhub_client.company_profile2(symbol=symbol)
@@ -2384,7 +2332,7 @@ class MarketDataCollector:
                         row["source"] = "tencent_quote+akshare_em"
                     else:
                         row["source"] += "+akshare_em"
-                    for k in ("industry", "ipo_date", "website", "full_name"):
+                    for k in ("industry", "ipo_date", "founded_date", "website", "full_name"):
                         if ex.get(k) and not row.get(k):
                             row[k] = ex[k]
 
@@ -2396,155 +2344,58 @@ class MarketDataCollector:
     
     
     def _get_macro_data(self, market: str, timeout: int = 10) -> Dict[str, Any]:
-        """
-        获取宏观经济数据 - 复用 global_market.py 的函数和缓存
-        
-        优势：
-        1. 数据与全球金融页面一致
-        2. 复用30秒/5分钟缓存，降低API调用
-        3. 已有完整的数据解读和级别判断
-        """
-        try:
-            from app.data_providers import get_cached as _get_cached
-            from app.data_providers.sentiment import (
-                fetch_vix as _fetch_vix,
-                fetch_dollar_index as _fetch_dollar_index,
-                fetch_yield_curve as _fetch_yield_curve,
-                fetch_fear_greed_index as _fetch_fear_greed_index,
-            )
-            
-            result = {}
-            
-            MACRO_CACHE_TTL = 21600  # 6 hours
-            cached_sentiment = _get_cached("market_sentiment", MACRO_CACHE_TTL)
-            if cached_sentiment:
-                logger.info("Using cached sentiment data from global_market (6h cache)")
-                if cached_sentiment.get('vix'):
-                    vix = cached_sentiment['vix']
-                    result['VIX'] = {
-                        'name': 'VIX恐慌指数',
-                        'description': vix.get('interpretation', ''),
-                        'price': vix.get('value', 0),
-                        'change': vix.get('change', 0),
-                        'changePercent': vix.get('change', 0),
-                        'level': vix.get('level', 'unknown'),
-                    }
-                
-                if cached_sentiment.get('dxy'):
-                    dxy = cached_sentiment['dxy']
-                    result['DXY'] = {
-                        'name': '美元指数',
-                        'description': dxy.get('interpretation', ''),
-                        'price': dxy.get('value', 0),
-                        'change': dxy.get('change', 0),
-                        'changePercent': dxy.get('change', 0),
-                        'level': dxy.get('level', 'unknown'),
-                    }
-                
-                if cached_sentiment.get('yield_curve'):
-                    yc = cached_sentiment['yield_curve']
-                    result['TNX'] = {
-                        'name': '美债10年收益率',
-                        'description': yc.get('interpretation', ''),
-                        'price': yc.get('yield_10y', 0),
-                        'change': yc.get('change', 0),
-                        'changePercent': 0,
-                        'spread': yc.get('spread', 0),
-                        'level': yc.get('level', 'unknown'),
-                    }
-                
-                if cached_sentiment.get('fear_greed'):
-                    fg = cached_sentiment['fear_greed']
-                    result['FEAR_GREED'] = {
-                        'name': '恐惧贪婪指数',
-                        'description': fg.get('classification', 'Neutral'),
-                        'price': fg.get('value', 50),
-                        'change': 0,
-                        'changePercent': 0,
-                    }
-                
-                if result:
-                    return result
-            
-            logger.info("Fetching macro data from global_market functions")
-            
-            with NonBlockingThreadPoolExecutor(max_workers=4) as executor:
-                futures = {
-                    executor.submit(_fetch_vix): "VIX",
-                    executor.submit(_fetch_dollar_index): "DXY",
-                    executor.submit(_fetch_yield_curve): "TNX",
-                    executor.submit(_fetch_fear_greed_index): "FEAR_GREED",
-                }
-                
-                try:
-                    for future in as_completed(futures, timeout=timeout):
-                        key = futures[future]
-                        try:
-                            data = future.result(timeout=5)
-                            if data:
-                                if key == 'VIX':
-                                    result[key] = {
-                                        'name': 'VIX恐慌指数',
-                                        'description': data.get('interpretation', ''),
-                                        'price': data.get('value', 0),
-                                        'change': data.get('change', 0),
-                                        'changePercent': data.get('change', 0),
-                                        'level': data.get('level', 'unknown'),
-                                    }
-                                elif key == 'DXY':
-                                    result[key] = {
-                                        'name': '美元指数',
-                                        'description': data.get('interpretation', ''),
-                                        'price': data.get('value', 0),
-                                        'change': data.get('change', 0),
-                                        'changePercent': data.get('change', 0),
-                                        'level': data.get('level', 'unknown'),
-                                    }
-                                elif key == 'TNX':
-                                    result[key] = {
-                                        'name': '美债10年收益率',
-                                        'description': data.get('interpretation', ''),
-                                        'price': data.get('yield_10y', 0),
-                                        'change': data.get('change', 0),
-                                        'changePercent': 0,
-                                        'spread': data.get('spread', 0),
-                                        'level': data.get('level', 'unknown'),
-                                    }
-                                elif key == 'FEAR_GREED':
-                                    result[key] = {
-                                        'name': '恐惧贪婪指数',
-                                        'description': data.get('classification', 'Neutral'),
-                                        'price': data.get('value', 50),
-                                        'change': 0,
-                                        'changePercent': 0,
-                                    }
-                        except Exception as e:
-                            logger.debug(f"Macro indicator {key} fetch failed: {e}")
-                except TimeoutError:
-                    logger.warning("Macro data fetch timed out")
-            
-            pass
-            
-            return result
-            
-        except ImportError as e:
-            logger.warning(f"Could not import from global_market: {e}")
-            return {}
-        except Exception as e:
-            logger.error(f"_get_macro_data failed: {e}")
-            return {}
-    
-    
+        from app.data_providers import get_cached
+        from app.data_providers import sentiment
+
+        providers = {
+            "vix": ("VIX", "CBOE Volatility Index", sentiment.fetch_vix),
+            "dxy": ("DXY", "US Dollar Index", sentiment.fetch_dollar_index),
+            "yield_curve": ("TNX", "US 10-Year Treasury Yield", sentiment.fetch_yield_curve),
+        }
+        if market == "Crypto":
+            providers["fear_greed"] = ("FEAR_GREED", "Fear and Greed Index", sentiment.fetch_fear_greed_index)
+        cached = get_cached("market_sentiment", 21600) or {}
+        result = {}
+
+        def add(key, item):
+            if not item or not item.get("source") or item.get("source") == "N/A":
+                return
+            stamp = item.get("as_of") or item.get("timestamp")
+            value = item.get("yield_10y" if key == "yield_curve" else "value")
+            if not stamp or value is None:
+                return
+            code, name, _ = providers[key]
+            result[code] = {
+                "name": name, "price": value, "source": item["source"], "as_of": stamp,
+                **{k: item[k] for k in ("change", "level", "spread", "yield_2y") if item.get(k) is not None},
+            }
+            if item.get("change") is not None and key != "yield_curve":
+                result[code]["changePercent"] = item["change"]
+
+        with NonBlockingThreadPoolExecutor(max_workers=4) as executor:
+            pending = {}
+            for key, (code, _, fetch) in providers.items():
+                add(key, cached.get(key))
+                if code not in result:
+                    pending[executor.submit(fetch)] = key
+            try:
+                for future in as_completed(pending, timeout=timeout):
+                    try:
+                        add(pending[future], future.result())
+                    except Exception:
+                        logger.debug("Macro source unavailable: %s", pending[future])
+            except TimeoutError:
+                for future in pending:
+                    future.cancel()
+        return result
+
     def _get_news(
         self, market: str, symbol: str, company_name: str = None, timeout: int = 8
     ) -> Dict[str, Any]:
-        """
-        获取新闻和情绪数据
-        
-        策略（按优先级）：
-        1. 结构化API (Finnhub) - 美股首选
-        2. 搜索引擎 (Tavily/Google/Bing/SerpAPI) - 补充搜索
-        3. 情绪分析 - Finnhub 社交媒体情绪
+        """Collect news and sentiment for a symbol.
+
+        Prefer structured Finnhub news for US equities, supplement it with search
+        results and include social sentiment when available.
         """
         news_list = []
         sentiment = {}
@@ -2592,7 +2443,7 @@ class MarketDataCollector:
                                 market, symbol, company_name, f"{item.get('headline', '')} {item.get('summary', '')}"
                             ),
                         })
-                    logger.info(f"Finnhub 新闻获取成功: {len(news_list)} 条")
+                    logger.info("Fetched %d news items from Finnhub", len(news_list))
             except Exception as e:
                 logger.debug(f"Finnhub news fetch failed: {e}")
         
@@ -2651,7 +2502,7 @@ class MarketDataCollector:
             collection["status"] = "headline_only"
         
         return {
-            "news": unique_news[:15],  # 最多15条
+            "news": unique_news[:15],
             "sentiment": sentiment,
             "collection": collection,
             "disclosures": events["disclosures"],
@@ -2660,11 +2511,7 @@ class MarketDataCollector:
     def _get_news_from_search(
         self, market: str, symbol: str, company_name: str = None, *, diagnostics: dict | None = None
     ) -> List[Dict[str, Any]]:
-        """
-        从搜索引擎获取新闻
-        
-        使用增强的搜索服务 (Tavily/Google/Bing/SerpAPI)
-        """
+        """Find recent news using the shared search providers."""
         news_list = []
         diagnostics = diagnostics if diagnostics is not None else {}
         diagnostics["status"] = "fetch_failed"
@@ -2693,7 +2540,7 @@ class MarketDataCollector:
                         "datetime": result.published_date or "",
                         "headline": result.title,
                         "summary": result.snippet[:200] if result.snippet else '',
-                        "source": f"搜索:{result.source}",
+                        "source": f"Search: {result.source}",
                         "url": result.url,
                         "sentiment": result.sentiment,
                         "evidence_depth": "snippet",
@@ -2703,11 +2550,11 @@ class MarketDataCollector:
                         market, symbol, company_name, f"{result.title} {result.snippet}"
                     )
                     news_list.append(item)
-                logger.info(f"搜索引擎新闻补充: {len(news_list)} 条 (来源: {response.provider})")
+                logger.info("Fetched %d additional news items from %s", len(news_list), response.provider)
             elif response.success:
                 diagnostics["status"] = "checked_empty"
         except Exception as e:
-            logger.debug(f"搜索引擎新闻获取失败: {e}")
+            logger.debug("News search failed (%s)", type(e).__name__)
         
         return news_list
 
@@ -2730,13 +2577,7 @@ class MarketDataCollector:
         return "background"
     
     def _get_global_major_events(self) -> List[Dict]:
-        """
-        获取全球重大事件新闻（地缘政治、战争、重大政策等）
-        这些事件会影响所有市场，特别是加密货币
-        
-        Returns:
-            全球重大事件新闻列表
-        """
+        """Find major geopolitical and policy events that may affect multiple markets."""
         news_list = []
         
         try:
@@ -2747,7 +2588,7 @@ class MarketDataCollector:
                 return news_list
             
             global_event_queries = [
-                "war conflict breaking news today"  # 只搜索最重要的查询，减少API调用
+                "war conflict breaking news today"  # Limit the number of queries to conserve API calls.
             ]
             
             for query in global_event_queries:
@@ -2755,7 +2596,7 @@ class MarketDataCollector:
                     response = search_service.search_with_fallback(
                         query=query,
                         max_results=2,
-                        days=1  # 只搜索最近1天的新闻
+                        days=1
                     )
                     
                     if response.success and response.results:
@@ -2776,10 +2617,10 @@ class MarketDataCollector:
                                     "datetime": result.published_date or '',
                                     "headline": result.title,
                                     "summary": result.snippet[:300] if result.snippet else '',
-                                    "source": f"全球事件:{result.source}",
+                                    "source": f"Global events: {result.source}",
                                     "url": result.url,
                                     "sentiment": "negative" if any(kw in text for kw in ["war", "conflict", "attack", "战争", "冲突", "袭击"]) else "neutral",
-                                    "is_global_event": True  # 标记为全球事件
+                                    "is_global_event": True
                                 })
                                 logger.info(f"Found global major event: {result.title[:60]}")
                 except Exception as e:
@@ -2794,7 +2635,7 @@ class MarketDataCollector:
                     seen_titles.add(title)
                     unique_events.append(item)
             
-            return unique_events[:5]  # 最多返回5条全球重大事件
+            return unique_events[:5]
             
         except Exception as e:
             logger.debug(f"Failed to get global major events: {e}")
@@ -2803,7 +2644,7 @@ class MarketDataCollector:
 _collector: Optional[MarketDataCollector] = None
 
 def get_market_data_collector() -> MarketDataCollector:
-    """获取市场数据采集器单例"""
+    """Return the shared market data collector."""
     global _collector
     if _collector is None:
         _collector = MarketDataCollector()

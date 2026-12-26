@@ -1419,6 +1419,39 @@ def test_binance_reduce_only_conflict_does_not_auto_stop_grid(monkeypatch):
     assert engine._last_reduce_only_conflict_ts > 0
 
 
+def test_grid_margin_rejection_defers_only_new_entries_across_actor_restarts(monkeypatch):
+    from app.services.grid.engine import GridEngine
+    from types import SimpleNamespace
+
+    def create():
+        return GridEngine(
+            575, "ETH/USDT", {"initial_capital": 1000, "market_type": "swap"},
+            {"exchange_id": "binance"}, create_client_fn=object, enqueue_market=lambda *a: False,
+        )
+
+    clock = [1000.0]
+    monkeypatch.setattr("app.services.grid.engine.time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr("app.services.grid.engine.append_strategy_log", lambda *args: None)
+    engine = create()
+    engine._record_order_error("long_entry", RuntimeError("Binance error -2019 Margin is insufficient."))
+    assert not engine.stop_requested
+    restored = create()
+    restored.restore_actor_snapshot(engine.actor_snapshot())
+    assert restored._entry_funds_retry_at == 1010.0
+
+    class Price:
+        def __float__(self):
+            raise LookupError("price evaluation")
+
+    for side in ("long", "short"):
+        assert not restored._place_limit(None, side + "_entry", "buy", Price(), reduce_only=False, pos_side=side)
+    with pytest.raises(LookupError, match="price evaluation"):
+        restored._place_limit(None, "long_exit", "sell", Price(), reduce_only=True, pos_side="long")
+    clock[0] += 10
+    with pytest.raises(LookupError, match="price evaluation"):
+        restored._place_limit(None, "long_entry", "buy", Price(), reduce_only=False, pos_side="long")
+
+
 def test_repeated_grid_order_errors_stop_locally_before_cleanup(monkeypatch):
     from app.services.grid.engine import GridEngine
 
@@ -2225,6 +2258,7 @@ def test_grid_entry_order_links_survive_partial_fills_and_reset_after_exit(monke
     state = SimpleNamespace(state=GridCellState.IDLE, leg_size=0, leg_entry_price=0, extra={})
     engine = object.__new__(GridEngine)
     engine.strategy_id, engine.symbol = 1, "BTC/USDT"
+    engine._order_errors_by_purpose = {}
     engine.trading_config = {"market_type": "swap"}
     engine._levels_and_cells = lambda: ([], [cell])
     engine._cell_record = lambda index: state
@@ -2248,3 +2282,40 @@ def test_grid_entry_order_links_survive_partial_fills_and_reset_after_exit(monke
     opening.id = 30
     engine.on_order_filled(opening, 1, 105)
     assert state.extra["entry_grid_order_ids"] == [30]
+    engine._paused_entries = False
+    engine._cell_allows_entry = lambda *a: True
+    engine._cell_state_by_index = lambda: {}
+    engine._place_limit = MagicMock()
+    engine._grid_budget_usdt = lambda index: 150
+    engine.cfg = SimpleNamespace(market_type="swap", leverage=1)
+    engine.on_order_filled(closing, .6, 110)
+    engine._place_limit.assert_not_called()
+    engine.on_order_filled(closing, .4, 110)
+    engine._place_limit.assert_called_once()
+    assert engine._place_limit.call_args.kwargs["quantity"] == pytest.approx(1)
+
+
+@pytest.mark.parametrize("direction", ["long", "short", "neutral"])
+def test_boundary_stop_retries_only_unqueued_exits_even_after_price_recovers(monkeypatch, direction):
+    from unittest.mock import Mock
+    from app.services.grid.engine import GridEngine
+
+    monkeypatch.setattr("app.services.grid.engine.append_strategy_log", Mock())
+    stop = Mock()
+    monkeypatch.setattr("app.services.strategy_lifecycle.auto_stop_live_strategy", stop)
+    queue = Mock(side_effect=[True, False, True] if direction == "neutral" else [False, True])
+    config = {"market_type": "swap", "bot_params": {
+        "gridDirection": direction, "lowerPrice": 90, "upperPrice": 110, "boundaryAction": "stop_loss"}}
+    engine = GridEngine(5, "BTC/USDT", config, {}, create_client_fn=Mock(), enqueue_market=queue)
+    engine.cancel_entry_orders_on_exchange = Mock()
+    assert engine.handle_boundary(111 if direction == "short" else 89)
+    assert engine._paused_entries and not engine.stop_requested
+    stop.assert_not_called()
+    resumed = GridEngine(5, "BTC/USDT", config, {}, create_client_fn=Mock(), enqueue_market=queue)
+    resumed.cancel_entry_orders_on_exchange = Mock()
+    resumed.restore_actor_snapshot(engine.actor_snapshot())
+    assert resumed.handle_boundary(100)
+    assert resumed.stop_requested
+    stop.assert_called_once()
+    expected = ["close_long", "close_short", "close_short"] if direction == "neutral" else ["close_" + direction] * 2
+    assert [call.args[0] for call in queue.call_args_list] == expected

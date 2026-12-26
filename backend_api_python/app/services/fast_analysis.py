@@ -3,10 +3,12 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 
 from app.utils.logger import get_logger
 from app.services.llm import LLMService
+from app.services.ai_token_meter import billable_task
 from app.services.market_data_collector import get_market_data_collector
 from app.services.fast_analysis_formatters import (
     build_crypto_factor_summary_code,
@@ -32,14 +34,7 @@ logger = get_logger(__name__)
 
 
 class FastAnalysisService(FastAnalysisScoringMixin):
-    """
-    快速分析服务 3.0
-    
-    架构：
-    1. 数据采集层 - MarketDataCollector (统一数据源)
-    2. 分析层 - 单次LLM调用 (强约束prompt)
-    3. 记忆层 - 分析历史存储和检索
-    """
+    """Combine shared market data, a constrained model request and analysis history."""
     
     def __init__(self):
         self.llm_service = LLMService()
@@ -64,22 +59,14 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         timeout: int = 45,
         recovery_target: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        使用统一的数据采集器收集市场数据
-        
-        数据层次：
-        1. 核心数据: 价格、K线、技术指标
-        2. 基本面: 公司信息、财务数据
-        3. 宏观数据: DXY、VIX、TNX、黄金等
-        4. 情绪数据: 新闻、市场情绪
-        """
+        """Collect prices, bars, indicators, fundamentals, macro data and sentiment."""
         collected = self.data_collector.collect_all(
             market=market,
             symbol=symbol,
             timeframe=timeframe,
             include_macro=include_macro,
             include_news=include_news,
-            timeout=timeout,  # 增加超时时间，确保数据收集完成
+            timeout=timeout,
         )
         if recovery_target is not None:
             self._backfill_primary_enrichment(recovery_target, collected)
@@ -383,7 +370,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         return format_financial_statements(statements)
     
     def _format_earnings_data(self, earnings: Dict[str, Any]) -> str:
-        """格式化盈利数据用于提示词"""
+        """Format earnings data for the model prompt."""
         if not earnings:
             return "盈利数据暂不可用"
         
@@ -427,7 +414,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         return "\n".join(lines) if lines else "盈利数据暂不可用"
     
     def _format_macro_summary(self, macro: Dict[str, Any], market: str) -> str:
-        """格式化宏观数据摘要"""
+        """Format a summary of macroeconomic indicators."""
         if not macro:
             return "宏观数据暂不可用"
         
@@ -497,7 +484,8 @@ class FastAnalysisService(FastAnalysisScoringMixin):
             if item.get("evidence_id")
         }
         ensemble_models = []
-        if os.getenv("ENABLE_AI_ENSEMBLE", "false").lower() == "true":
+        from app.services.ai_model_selection import requested_model
+        if not requested_model() and os.getenv("ENABLE_AI_ENSEMBLE", "false").lower() == "true":
             for item in (os.getenv("AI_ENSEMBLE_MODELS") or "").split(","):
                 normalized = item.strip()
                 if normalized and normalized not in ensemble_models:
@@ -531,6 +519,8 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         if not has_majority:
             vote = "HOLD"
         selected = analyses[decisions.index(vote)].copy() if vote in decisions else analyses[0].copy()
+        if "_llm_contract" in selected:
+            selected["_llm_contract"].pop("model_decision", None)
         selected.update({
             "decision": vote,
             "_ensemble_vote": dict(vote_counts),
@@ -575,12 +565,17 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         data: Dict[str, Any],
         market: str,
         symbol: str,
+        research_view: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Attach V1 and apply its deterministic quality gate to legacy fields."""
         try:
+            if (data.get("price") or {}).get("basis") == "daily_close" and data.get("kline"):
+                result.setdefault("market_data", {}).update(
+                    price_basis="daily_close", price_session=data["kline"][-1].get("session")
+                )
             report = build_professional_report(
                 data,
-                result,
+                {**result, "research_view": research_view},
                 data_tier="community",
                 account_risk_budget_pct=float(
                     os.getenv("PROFESSIONAL_REPORT_RISK_BUDGET_PCT", "1.0") or 1.0
@@ -631,19 +626,95 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         data["crypto_factors"] = crypto_factors
         return data
 
+    def _primary_analysis_data(self, market, symbol, timeframe, snapshot_id, *, entry="professional"):
+        if not snapshot_id:
+            return self._collect_market_data(market, symbol, timeframe, include_macro=True, include_news=True)
+        from app.research.equity_client import analysis_data, read
+
+        if timeframe != "1D":
+            return None
+        data = analysis_data(read(market, symbol, entry, snapshot_id))
+        if not data:
+            return None
+        bars = data["kline"]
+        indicators = self.data_collector._calculate_indicators(bars) if len(bars) >= 2 else {}
+        if indicators and len(bars) < 20:
+            # The shared calculator substitutes the last price for unavailable moving averages.
+            averages = indicators.get("moving_averages", {})
+            averages.pop("ma20", None)
+            averages.pop("trend", None)
+            indicators.pop("trend", None)
+            if len(bars) < 10:
+                averages.pop("ma10", None)
+            if indicators.get("levels"):
+                indicators["levels"]["method"] = "pivot_swing_weighted"
+            if len(bars) < 14:
+                indicators.pop("volatility", None)
+                indicators.pop("trading_levels", None)
+        return {**data, "indicators": indicators or {}}
+
+    def _write_professional_report(self, result, snapshot_id, user_id, started):
+        from app.professional_report.research_note import write_research_note
+
+        market, symbol = result["market"], result["symbol"]
+        timeframe = str(result["timeframe"] or "1D").strip().upper()
+        options = {}
+        if market == "Crypto":
+            from app.research.equity_client import read_crypto_options
+            options = read_crypto_options(symbol)
+        data = self._primary_analysis_data(market, symbol, timeframe, snapshot_id)
+        if snapshot_id and not data:
+            return {**result, "error": "equityResearch.notReady"}
+        data = {"market": market, "symbol": symbol, "timeframe": timeframe, **(data or {})}
+        if market == "Crypto":
+            options = options or read_crypto_options(symbol)
+            if options:
+                data["options"] = options
+                data["collected_at"] = datetime.now(timezone.utc).isoformat()
+        data.setdefault("collected_at", datetime.now(timezone.utc).isoformat())
+        price = data.get("price") or {}
+        current = price.get("price")
+        indicators = data.get("indicators") or {}
+        model_started = time.time()
+        note, analysis, reads = write_research_note(self.llm_service, data, result["model"], result["language"])
+        plan = {key: analysis.get(key) for key in ("decision", "entry_price", "stop_loss", "take_profit")}
+        if not current or price.get("stale") or not all(plan.values()) or plan["decision"] == "HOLD":
+            plan = {"decision": "HOLD"}
+        if plan["decision"] != analysis["decision"]:
+            analysis["_note_metadata"]["action_supplied"] = False
+        result.update(
+            summary=analysis["summary"], decision=plan["decision"], confidence=analysis["confidence"],
+            reasons=analysis["key_reasons"], risks=analysis["risks"], detailed_analysis=analysis["analysis"],
+            market_data={"current_price": current, "change_24h": price.get("changePercent"),
+                         **{k: (indicators.get("levels") or {}).get(k) for k in ("support", "resistance")}},
+            indicators=indicators, trading_plan=plan, score_source="research_note_v1",
+            llm_time_ms=int((time.time() - model_started) * 1000),
+            research_note=note, public_reads=reads, note_metadata=analysis["_note_metadata"],
+        )
+        self._attach_professional_report(result, data, market, symbol, analysis.get("research_view"))
+        result.pop("research_note")
+        result.pop("public_reads")
+        result.pop("note_metadata")
+        if not result.get("professional_report"):
+            return {**result, "error": "professional_report_v1 generation failed"}
+        result["analysis_time_ms"] = int((time.time() - started) * 1000)
+        memory_id = self._store_analysis_memory(result, user_id=user_id)
+        if memory_id:
+            result["memory_id"] = memory_id
+        return result
+
+    @billable_task('ai_analysis')
     def analyze(self, market: str, symbol: str, language: str = 'en-US',
                 model: str = None, timeframe: str = "1D", user_id: int = None,
-                research_mode: str = "research") -> Dict[str, Any]:
+                research_mode: str = "research", equity_snapshot_id: str = None,
+                professional_report: bool = False) -> Dict[str, Any]:
         """
-        Run fast single-call analysis.
-        
+        Run an interactive research note or the existing consensus analysis.
+
         Args:
-            market: Market type (Crypto, USStock, etc.)
-            symbol: Trading pair or stock symbol
-            language: Response language (zh-CN or en-US)
-            model: LLM model to use
-            timeframe: Analysis timeframe (1D, 4H, etc.)
-            user_id: User ID for storing analysis history
+            professional_report: Use the model-directed, read-only report workflow.
+            equity_snapshot_id: Pin the selected equity research evidence.
+            user_id: Tenant for metering and history.
         
         Returns:
             Complete analysis result with actionable recommendations.
@@ -669,6 +740,8 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         try:
             # Phase 1: Data collection (multi-timeframe for consensus)
             logger.info(f"Fast analysis starting: {market}:{symbol}")
+            if professional_report:
+                return self._write_professional_report(result, equity_snapshot_id, user_id, start_time)
 
             # Consensus timeframes:
             env_tfs = os.getenv("AI_ANALYSIS_CONSENSUS_TIMEFRAMES", "").strip()
@@ -701,14 +774,11 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                 # De-dup keep order
                 seen = set()
                 consensus_timeframes = [x for x in consensus_timeframes if not (x in seen or seen.add(x))]
-            # Collect primary data (macro + news) for prompt quality
-            primary_data = self._collect_market_data(
-                market,
-                symbol,
-                primary_tf,
-                include_macro=True,
-                include_news=True,
-            )
+            primary_data = self._primary_analysis_data(market, symbol, primary_tf, equity_snapshot_id, entry="stock")
+            if equity_snapshot_id:
+                if primary_data is None:
+                    return {"error": "equityResearch.notReady"}
+                consensus_timeframes = [primary_tf]
             primary_data["research_mode"] = research_mode
 
             # Collect extra timeframes for objective consensus (technical-only for cost)
@@ -791,7 +861,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
 
             # Extra horizon score (not used in consensus override):
             # add 1W objective score for short/medium trend outlook.
-            if "1W" not in objective_by_tf:
+            if not equity_snapshot_id and "1W" not in objective_by_tf:
                 try:
                     d_1w = self._collect_market_data(
                         market,
@@ -814,7 +884,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                     logger.debug(f"1W outlook score skipped: {e}")
 
             # Short-horizon outlook: 1H bar (24h-style), not 1D close
-            if "1H" not in objective_by_tf:
+            if not equity_snapshot_id and "1H" not in objective_by_tf:
                 try:
                     d_1h = self._collect_market_data(
                         market,
@@ -1001,7 +1071,9 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                     "strength": _trend_strength(score_1m),
                 },
             }
-            trend_outlook_summary = build_trend_outlook_summary(trend_outlook, language)
+            if equity_snapshot_id:
+                trend_outlook = {}
+            trend_outlook_summary = build_trend_outlook_summary(trend_outlook, language) if trend_outlook else ""
             self._replace_failed_llm_narrative(
                 analysis,
                 trend_outlook_summary,
@@ -1029,7 +1101,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
             ):
                 min_abs_override = max(min_abs_override, 55.0 if risk_context.get("panic_breakdown") else 40.0)
 
-            if should_override_with_consensus(consensus_decision, consensus_abs, min_abs_override):
+            if not equity_snapshot_id and should_override_with_consensus(consensus_decision, consensus_abs, min_abs_override):
                 final_decision = consensus_decision
                 if llm_decision != final_decision:
                     logger.warning(
@@ -1075,7 +1147,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                 }
                 for k, v in objective_by_tf.items()
             }
-            analysis["consensus"] = {
+            analysis["consensus"] = {} if equity_snapshot_id else {
                 "consensus_score": consensus_score,
                 "consensus_decision": consensus_decision,
                 "consensus_abs": consensus_abs,
@@ -1153,9 +1225,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                 "model": model,  # Model is already set in result initialization
                 "language": language,  # Ensure language is included for task record
                 "detailed_analysis": {
-                    "technical": detailed_analysis.get("technical", ""),
-                    "fundamental": detailed_analysis.get("fundamental", ""),
-                    "sentiment": detailed_analysis.get("sentiment", ""),
+                    key: detailed_analysis.get(key, "") for key in ("technical", "fundamental", "sentiment")
                 },
                 "trading_plan": {
                     "entry_price": analysis.get("entry_price"),
@@ -1176,6 +1246,8 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                 "risks": analysis.get("risks", []),
                 "evidence_claims": analysis.get("evidence_claims", []),
                 "llm_contract": analysis.get("_llm_contract", {}),
+                **{key: analysis[key] for key in ("macro_analysis", "disclosure_analysis")
+                   if analysis.get(key) and data.get("research_evidence")},
                 **score_payload,
                 "objective_score": analysis.get("objective_score", {}),
                 "crypto_factors": data.get("crypto_factors", {}),
@@ -1202,7 +1274,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
                 "data_collection_time_ms": (data.get("_meta") or {}).get("duration_ms", 0),
             })
 
-            self._attach_professional_report(result, data, market, symbol)
+            self._attach_professional_report(result, data, market, symbol, analysis.get("research_view"))
             
             # Store in memory for future retrieval and get memory_id for feedback
             memory_id = self._store_analysis_memory(result, user_id=user_id)
@@ -1276,10 +1348,9 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         return "\n".join(guidance_parts) if guidance_parts else "Technical data is insufficient; prefer HOLD."
     
     def _has_major_news(self, news_data: List[Dict]) -> bool:
-        """
-        检查是否有重大新闻事件。
-        重大新闻包括：监管变化、重大合作、丑闻、重大政策、地缘政治事件等。
-        地缘类使用词边界与分级，避免 toward/extension/us 等子串误判。
+        """Detect material regulatory, corporate and geopolitical events.
+
+        Use word boundaries for ambiguous geopolitical terms to avoid substring matches.
         """
         if not news_data:
             return False
@@ -1321,29 +1392,26 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         return False
     
     def _has_macro_event(self, macro_data: Dict, market: str) -> bool:
-        """
-        检查是否有重大宏观事件。
-        重大宏观事件包括：VIX异常高、DXY大幅波动、利率政策变化等。
-        """
+        """Check for exceptional volatility, dollar moves and interest rate changes."""
         if not macro_data:
             return False
         
         if "VIX" in macro_data:
             vix = macro_data["VIX"]
             vix_value = vix.get("price", 0)
-            if vix_value > 30:  # VIX > 30 表示极度恐慌
+            if vix_value > 30:  # A high VIX signals extreme fear.
                 return True
         
         if "DXY" in macro_data:
             dxy = macro_data["DXY"]
             change_pct = abs(dxy.get("changePercent", 0))
-            if change_pct > 1.0:  # 美元指数波动超过1%
+            if change_pct > 1.0:
                 return True
         
         if "TNX" in macro_data and market in ["USStock", "Crypto"]:
             tnx = macro_data["TNX"]
             change_pct = abs(tnx.get("changePercent", 0))
-            if change_pct > 2.0:  # 利率变化超过2%
+            if change_pct > 2.0:
                 return True
         
         return False
@@ -1404,15 +1472,9 @@ class FastAnalysisService(FastAnalysisScoringMixin):
     
     def _validate_decision_against_indicators(self, analysis: Dict, indicators: Dict, confidence: int, 
                                                has_major_news: bool = False, has_macro_event: bool = False) -> Dict:
-        """
-        根据技术指标验证决策的合理性，但允许宏观/新闻因素覆盖技术指标。
-        
-        Args:
-            analysis: AI分析结果
-            indicators: 技术指标数据
-            confidence: 置信度
-            has_major_news: 是否有重大新闻事件
-            has_macro_event: 是否有重大宏观事件
+        """Check the decision against indicators and confidence.
+
+        Major news or macro events may outweigh the technical signal.
         """
         decision = analysis.get("decision", "HOLD")
         rsi_data = indicators.get("rsi", {})
@@ -1469,7 +1531,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
             if not direction_supported_by_consensus(analysis, decision):
                 logger.warning(f"Decision {decision} with low confidence {confidence}, forcing to HOLD")
                 analysis["decision"] = "HOLD"
-                analysis["confidence"] = max(confidence, 45)  # 降低置信度
+                analysis["confidence"] = max(confidence, 45)
                 analysis["decision_guard"] = "low_confidence_without_consensus"
                 return analysis
             logger.info(
@@ -1558,25 +1620,7 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         return "ranging"
 
     def _score_to_decision(self, score: float, *, market: str = "Crypto") -> str:
-        """
-        根据客观评分转换为决策
-        
-        优化后的阈值（大幅缩小HOLD区间，使决策更明确）：
-        - score >= +20: BUY（利多）
-        - score <= -20: SELL（利空）
-        - -20 < score < +20: HOLD（中性）
-        
-        分级决策（用于更细粒度的判断）：
-        - score >= +70: 强烈BUY
-        - +40 <= score < +70: 明显BUY
-        - +20 <= score < +40: BUY
-        - +10 < score < +20: 弱利多（倾向于BUY，但可HOLD）
-        - -10 <= score <= +10: 中性HOLD（真正的中性区间）
-        - -20 < score < -10: 弱利空（倾向于SELL，但可HOLD）
-        - -40 < score <= -20: SELL
-        - -70 < score <= -40: 明显SELL
-        - score <= -70: 强烈SELL
-        """
+        """Map the score to BUY, SELL or HOLD using the thresholds for this market."""
         cfg = self._get_ai_calibration(market=market)
         buy_thr = float(cfg.get("buy_threshold") or 20.0)
         sell_thr = float(cfg.get("sell_threshold") or -20.0)
@@ -1618,6 +1662,10 @@ class FastAnalysisService(FastAnalysisScoringMixin):
         try:
             from app.services.analysis_memory import get_analysis_memory
             memory = get_analysis_memory()
+            from app.services.ai_token_meter import current_receipt
+            receipt = current_receipt()
+            if receipt:
+                result['ai_usage'] = receipt
             memory_id = memory.store(result, user_id=user_id)
             
             # Also save to qd_analysis_tasks for admin statistics

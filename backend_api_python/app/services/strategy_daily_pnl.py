@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable
 
-from app.utils.db import get_db_connection
+from app.utils.db import get_db_connection, get_db_transaction
 from app.utils.logger import get_logger
 from app.utils.pnl import POSITION_UNREALIZED_PNL_SQL
 
@@ -26,10 +26,10 @@ except Exception:  # pragma: no cover
 
 logger = get_logger(__name__)
 
-_CAPTURE_INTERVAL_SECONDS = 300
+_BASIS_CHECK_SECONDS = 300
 _OPENING_SNAPSHOT_TOLERANCE_SECONDS = 15 * 60
 _capture_lock = threading.Lock()
-_last_capture_monotonic: Dict[int, float] = {}
+_last_basis_check: Dict[int, int] = {}
 
 
 def resolve_business_day_window(
@@ -52,31 +52,40 @@ def resolve_business_day_window(
     )
 
 
+def _naive_utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
 def choose_opening_equity(
     *,
     day_start: datetime,
     before: Dict[str, Any] | None,
     after: Dict[str, Any] | None,
-    reconstructed: float,
-) -> tuple[float, bool, str]:
-    """Choose the closest day-opening equity and report whether it is exact."""
+    reconstructed: float | None,
+) -> tuple[float | None, bool, str]:
+    """Use a near-midnight mark, or the ledger if overnight exposure is ruled out."""
     candidates: list[tuple[float, Dict[str, Any], str]] = []
     for row, source in ((before, "snapshot_before"), (after, "snapshot_after")):
-        if not row or row.get("captured_at") is None:
+        if not row or row.get("captured_at") is None or row.get("equity") is None:
             continue
-        captured_at = row["captured_at"]
-        if getattr(captured_at, "tzinfo", None) is not None:
-            captured_at = captured_at.astimezone(timezone.utc).replace(tzinfo=None)
+        captured_at = _naive_utc(row["captured_at"])
         distance = abs((captured_at - day_start).total_seconds())
-        candidates.append((distance, row, source))
+        if distance <= _OPENING_SNAPSHOT_TOLERANCE_SECONDS:
+            candidates.append((distance, row, source))
     if candidates:
-        distance, row, source = min(candidates, key=lambda item: item[0])
-        return (
-            float(row.get("equity") or 0.0),
-            distance > _OPENING_SNAPSHOT_TOLERANCE_SECONDS,
-            source,
-        )
-    return float(reconstructed or 0.0), True, "ledger_reconstruction"
+        _, row, source = min(candidates, key=lambda item: item[0])
+        return float(row["equity"]), False, source
+    if reconstructed is None:
+        return None, False, "unavailable"
+    return float(reconstructed), True, "ledger_reconstruction"
+
+
+def _flat_at_open(item: Dict[str, Any], day_start: datetime) -> bool:
+    """A flat book now may still have closed a carried position earlier today."""
+    first, last = item.get("first_trade_at"), item.get("last_trade_at")
+    if first is not None and _naive_utc(first) >= day_start:
+        return True
+    return not item.get("open_positions") and (last is None or _naive_utc(last) < day_start)
 
 
 def load_strategy_daily_metrics(
@@ -85,7 +94,7 @@ def load_strategy_daily_metrics(
     user_id: int,
     client_timezone: str = "",
 ) -> Dict[int, Dict[str, Any]]:
-    """Capture current equity and return lifetime plus daily metrics in bulk."""
+    """Return lifetime and local-day metrics without writing snapshots."""
     rows = [dict(row) for row in (strategies or [])]
     strategy_ids = sorted({int(row.get("id") or 0) for row in rows if int(row.get("id") or 0) > 0})
     if not strategy_ids:
@@ -104,11 +113,18 @@ def load_strategy_daily_metrics(
 
     metrics: Dict[int, Dict[str, Any]] = {}
     for strategy_id, item in current.items():
+        flat_at_open = _flat_at_open(item, day_start)
+        prior = before.get(strategy_id)
+        last_trade = item.get("last_trade_at")
+        if flat_at_open and prior and prior.get("captured_at") and last_trade:
+            # Even a recent snapshot can predate the final fill of the previous day.
+            if _naive_utc(prior["captured_at"]) < _naive_utc(last_trade) < day_start:
+                prior = None
         opening, estimated, source = choose_opening_equity(
             day_start=day_start,
-            before=before.get(strategy_id),
-            after=after.get(strategy_id),
-            reconstructed=float(reconstructed.get(strategy_id, item["initial_capital"])),
+            before=prior,
+            after=None if flat_at_open else after.get(strategy_id),
+            reconstructed=reconstructed.get(strategy_id) if flat_at_open else None,
         )
         reset = capital_resets.get(strategy_id)
         if reset:
@@ -119,11 +135,11 @@ def load_strategy_daily_metrics(
         metrics[strategy_id] = {
             "current_equity": round(current_equity, 8),
             "total_pnl": round(current_equity - float(item["initial_capital"]), 8),
-            "today_pnl": round(current_equity - opening, 8),
+            "today_pnl": round(current_equity - opening, 8) if opening is not None else None,
             "today_pnl_estimated": bool(estimated),
             "today_pnl_source": source,
             "today_pnl_timezone": resolved_timezone,
-            "today_opening_equity": round(opening, 8),
+            "today_opening_equity": round(opening, 8) if opening is not None else None,
             "completed_trades": int(item.get("completed_trades") or 0),
             "wins": int(item.get("wins") or 0),
             "win_rate": round(float(item.get("win_rate") or 0.0), 8),
@@ -132,19 +148,22 @@ def load_strategy_daily_metrics(
 
 
 def maybe_capture_strategy_equity_snapshot(strategy_id: int) -> None:
-    """Best-effort five-minute mark-to-market capture for running strategies."""
+    """Capture the first heartbeat of each local hour, plus capital resets."""
     sid = int(strategy_id or 0)
     if sid <= 0 or os.getenv("SKIP_STARTUP_HOOKS") == "1":
         return
-    now_mono = time.monotonic()
+    check = int(time.time()) // _BASIS_CHECK_SECONDS
     with _capture_lock:
-        last = float(_last_capture_monotonic.get(sid, 0.0))
-        if now_mono - last < _CAPTURE_INTERVAL_SECONDS:
+        if _last_basis_check.get(sid) == check:
             return
-        _last_capture_monotonic[sid] = now_mono
+        _last_basis_check[sid] = check
     try:
-        current = _load_current_equity([sid])
-        _capture_rows(current.values())
+        with get_db_transaction() as db:
+            cur = db.cursor()
+            try:
+                _capture_if_due(cur, sid)
+            finally:
+                cur.close()
     except Exception as exc:  # runtime monitoring must never stop trading
         logger.debug("strategy equity snapshot skipped: %s", exc)
 
@@ -192,6 +211,7 @@ def _load_current_equity(strategy_ids: Iterable[int], user_id: int | None = None
             f"""
             WITH trade_totals AS (
                 SELECT strategy_id,
+                       MIN(created_at) AS first_trade_at, MAX(created_at) AS last_trade_at,
                        SUM(COALESCE(profit, 0) - COALESCE(commission_quote, commission, 0)) AS realized_net,
                        COUNT(*) FILTER (
                            WHERE LOWER(COALESCE(type, '')) NOT LIKE 'open%%'
@@ -230,14 +250,15 @@ def _load_current_equity(strategy_ids: Iterable[int], user_id: int | None = None
                 WHERE strategy_id IN ({placeholders})
             ), virtual_trade_totals AS (
                 SELECT strategy_id,
+                       MIN(created_at) AS first_trade_at, MAX(created_at) AS last_trade_at,
                        COUNT(*) FILTER (
-                           WHERE LOWER(COALESCE(type, '')) NOT LIKE 'open%%'
-                             AND LOWER(COALESCE(type, '')) NOT LIKE 'add%%'
+                           WHERE LOWER(COALESCE(type, '')) IN
+                               ('close_long', 'reduce_long', 'close_short', 'reduce_short')
                              AND profit IS NOT NULL
                        ) AS completed_trades,
                        COUNT(*) FILTER (
-                           WHERE LOWER(COALESCE(type, '')) NOT LIKE 'open%%'
-                             AND LOWER(COALESCE(type, '')) NOT LIKE 'add%%'
+                           WHERE LOWER(COALESCE(type, '')) IN
+                               ('close_long', 'reduce_long', 'close_short', 'reduce_short')
                              AND profit IS NOT NULL
                              AND profit > 0
                        ) AS wins
@@ -246,13 +267,15 @@ def _load_current_equity(strategy_ids: Iterable[int], user_id: int | None = None
                 GROUP BY strategy_id
             ), virtual_position_totals AS (
                 SELECT strategy_id,
-                       SUM(COALESCE(unrealized_pnl, 0)) AS unrealized,
+                       SUM(CASE WHEN size <> 0 THEN COALESCE(unrealized_pnl, 0) ELSE 0 END) AS unrealized,
                        SUM(CASE WHEN ABS(COALESCE(size, 0)) > 0 THEN 1 ELSE 0 END) AS open_positions
                 FROM qd_strategy_virtual_positions
                 WHERE strategy_id IN ({placeholders})
                 GROUP BY strategy_id
             )
             SELECT s.id AS strategy_id, s.user_id, s.created_at, s.status, s.execution_mode,
+                   t.first_trade_at, t.last_trade_at,
+                   vt.first_trade_at AS virtual_first_trade_at, vt.last_trade_at AS virtual_last_trade_at,
                    COALESCE(s.initial_capital, 0) AS initial_capital,
                    COALESCE(t.realized_net, 0) AS realized_net,
                    COALESCE(f.funding_payment, 0) AS funding_payment,
@@ -299,6 +322,8 @@ def _load_current_equity(strategy_ids: Iterable[int], user_id: int | None = None
             completed_trades = int(row.get("virtual_completed_trades") or 0)
             wins = int(row.get("virtual_wins") or 0)
             row["open_positions"] = int(row.get("virtual_open_positions") or 0)
+            row["first_trade_at"] = row.get("virtual_first_trade_at")
+            row["last_trade_at"] = row.get("virtual_last_trade_at")
         output[strategy_id] = {
             **row,
             "initial_capital": initial,
@@ -314,66 +339,57 @@ def _load_current_equity(strategy_ids: Iterable[int], user_id: int | None = None
     return output
 
 
-def _capture_rows(rows: Iterable[Dict[str, Any]]) -> None:
-    values = [dict(row) for row in rows]
-    if not values:
+def _hour_start(now: datetime, timezone_name: str) -> datetime:
+    # Subtract elapsed local minutes in UTC so a repeated DST hour has its own mark.
+    tz, _ = _zone(timezone_name or os.getenv("TZ", "UTC"))
+    utc = _naive_utc(now)
+    local = utc.replace(tzinfo=timezone.utc).astimezone(tz)
+    return utc - timedelta(minutes=local.minute, seconds=local.second, microseconds=local.microsecond)
+
+
+def _capture_if_due(cur, sid: int) -> None:
+    # Serialize only snapshot writers, never lock the strategy row used by execution.
+    cur.execute("""
+        SELECT s.user_id, s.initial_capital, u.timezone, NOW() AT TIME ZONE 'UTC' AS stamp,
+               pg_try_advisory_xact_lock(hashtextextended('equity-hour:' || s.id::text, 0)) AS acquired
+        FROM qd_strategies_trading s JOIN qd_users u ON u.id = s.user_id
+        WHERE s.id = %s
+    """, (sid,))
+    info = cur.fetchone()
+    if not info or not info["acquired"]:
         return
-    try:
-        with get_db_connection() as db:
-            cur = db.cursor()
-            for row in values:
-                capture_interval = (
-                    _CAPTURE_INTERVAL_SECONDS
-                    if str(row.get("status") or "").lower() == "running" or int(row.get("open_positions") or 0) > 0
-                    else 24 * 60 * 60
-                )
-                cur.execute(
-                    """
-                    SELECT initial_capital
-                    FROM qd_strategy_equity_snapshots
-                    WHERE strategy_id = %s
-                    ORDER BY captured_at DESC, id DESC
-                    LIMIT 1
-                    """,
-                    (int(row.get("strategy_id") or 0),),
-                )
-                previous = cur.fetchone() or {}
-                previous_capital = previous.get("initial_capital")
-                current_capital = float(row.get("initial_capital") or 0.0)
-                capital_changed = (
-                    previous_capital not in (None, "")
-                    and abs(float(previous_capital or 0.0) - current_capital) > 1e-8
-                )
-                cur.execute(
-                    """
-                    INSERT INTO qd_strategy_equity_snapshots
-                        (user_id, strategy_id, equity, realized_pnl, unrealized_pnl,
-                         initial_capital, basis_reason, captured_at)
-                    SELECT %s, %s, %s, %s, %s, %s, %s, NOW()
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM qd_strategy_equity_snapshots
-                        WHERE strategy_id = %s
-                          AND captured_at >= NOW() - (%s * INTERVAL '1 second')
-                          AND NOT %s
-                    )
-                    """,
-                    (
-                        int(row.get("user_id") or 0),
-                        int(row.get("strategy_id") or 0),
-                        float(row.get("equity") or 0.0),
-                        float(row.get("realized_net") or 0.0),
-                        float(row.get("unrealized") or 0.0),
-                        current_capital,
-                        "capital_change" if capital_changed else "",
-                        int(row.get("strategy_id") or 0),
-                        capture_interval,
-                        bool(capital_changed),
-                    ),
-                )
-            db.commit()
-            cur.close()
-    except Exception as exc:
-        logger.debug("strategy equity snapshot capture skipped: %s", exc)
+    uid, stamp = int(info["user_id"]), info["stamp"]
+    cur.execute("""
+        SELECT captured_at, initial_capital FROM qd_strategy_equity_snapshots
+        WHERE strategy_id = %s AND user_id = %s
+        ORDER BY captured_at DESC, id DESC LIMIT 1
+    """, (sid, uid))
+    previous = cur.fetchone()
+    if previous:
+        last = _naive_utc(previous["captured_at"])
+        capital = float(previous["initial_capital"] or 0)
+        if (last >= _hour_start(stamp, info["timezone"])
+                and abs(capital - float(info["initial_capital"] or 0)) <= 1e-8):
+            return
+
+    # The ledger aggregation is only needed when a new mark is due.
+    row = _load_current_equity([sid], user_id=uid).get(sid)
+    if not row:
+        return
+    reason = ""
+    if previous:
+        if abs(capital - row["initial_capital"]) > 1e-8:
+            reason = "capital_change"
+        elif row["status"] != "running" and not row["open_positions"] and last > stamp - timedelta(days=1):
+            return
+
+    cur.execute("""
+        INSERT INTO qd_strategy_equity_snapshots
+            (user_id, strategy_id, equity, realized_pnl, unrealized_pnl,
+             initial_capital, basis_reason, captured_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (uid, sid, row["equity"], row["realized_net"], row["unrealized"],
+          row["initial_capital"], reason, stamp))
 
 
 def _load_boundary_snapshots(
@@ -446,6 +462,10 @@ def _load_reconstructed_opening(strategy_ids: list[int], user_id: int, day_start
                             SELECT SUM(COALESCE(v.profit, 0) - COALESCE(v.commission_quote, 0))
                             FROM qd_strategy_virtual_trades v
                             WHERE v.strategy_id = s.id AND v.created_at < %s
+                        ), 0) + COALESCE((
+                            SELECT SUM(COALESCE(f.amount, 0))
+                            FROM qd_strategy_funding_fees f
+                            WHERE f.strategy_id = s.id AND f.exchange_id = 'virtual' AND f.occurred_at < %s
                         ), 0)
                         ELSE COALESCE((
                             SELECT SUM(COALESCE(t.profit, 0) - COALESCE(t.commission_quote, t.commission, 0))
@@ -464,7 +484,7 @@ def _load_reconstructed_opening(strategy_ids: list[int], user_id: int, day_start
             FROM qd_strategies_trading s
             WHERE s.id IN ({placeholders}) AND s.user_id = %s
             """,
-            tuple([day_start, day_start, day_start, day_start] + strategy_ids + [int(user_id)]),
+            tuple([day_start] * 5 + strategy_ids + [int(user_id)]),
         )
         rows = cur.fetchall() or []
         cur.close()

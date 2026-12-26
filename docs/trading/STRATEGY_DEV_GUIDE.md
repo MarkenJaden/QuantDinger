@@ -1,5 +1,7 @@
 # Strategy API V2 Development Guide
 
+> Forthright futures currently support manual trading only. Automated futures strategy execution is disabled; contract specification notes below are retained for future integration.
+
 > Applies to: the current executable QuantDinger strategy contract
 > Audience: first-time strategy authors, indicator-conversion users, and developers targeting both backtest and live execution
 
@@ -74,6 +76,8 @@ Workflow:
 4. Choose dates, capital, commission, slippage, and parameters.
 5. Inspect executions, closed trades, the order ledger, equity, and holdings.
 6. Create a deployment only after the backtest behaves as intended. New deployments start stopped.
+
+Backtest metrics use the full simulation. New saved results and chart responses group intraday equity and benchmark data by hour, with up to 512 points per series across the whole period. The equity series retains the endpoints, extremes, maximum drawdown pair and first insolvency boundary. Aligned benchmarks use the same timestamps. Use the reported metrics for analysis because chart samples omit intermediate moves.
 
 ---
 
@@ -157,6 +161,10 @@ A valid response contains <code>valid: true</code> and the manifest. Verify the 
 | MOEX | <code>MOEX:SBER</code> |
 
 The parser also normalizes selected aliases, such as <code>600519.XSHG</code> to <code>CNStock:600519.SH</code> and <code>BTCUSDT</code> to <code>BTC/USDT</code>.
+
+Within an explicit Hong Kong stock context, numeric and HK-prefixed aliases are normalized to five digits plus <code>.HK</code>. Dynamic pool members use this same identity for data, strategy callbacks, deployment validation and execution; duplicate aliases retain their historical membership periods. Public pool source records are not rewritten. This normalization does not apply to Crypto-routed equity products or futures contracts.
+
+This applies to every HKStock universe: Hang Seng (<code>hk_hsi</code>), Hang Seng Tech (<code>hk_tech30</code>), China Enterprises (<code>hk_china_enterprises50</code>), Stock Connect (<code>hk_stock_connect</code>), ETFs (<code>hk_etf</code>), custom pools and watchlists. Pool and index references remain dynamic; use the canonical identifiers returned by <code>get_universe_stocks()</code> / <code>get_index_stocks(...)</code> unchanged for history, factors, positions and orders. Do not strip the prefix/suffix or replace point-in-time constituents with a fixed list. Normalization does not supply missing history or relax live-account eligibility and board-lot requirements. US share classes such as <code>USStock:BRK.B</code> remain unchanged. Catalog underlying metadata may retain <code>00700</code>; it must not replace an exchange product's execution identifier.
 
 Broker-listed securities use <code>Market:Symbol</code> as their canonical strategy identity. Do not append a broker or listing venue such as <code>@NASDAQ</code>, <code>@NYSE</code>, <code>@HKEX</code>, or <code>@spot</code> to <code>USStock</code>, <code>HKStock</code>, <code>CNStock</code>, <code>Forex</code>, <code>Futures</code>, or <code>MOEX</code> identifiers. The runtime keeps broker and listing metadata separately for execution. Ordinary Crypto strategy source uses the product-only suffix <code>@spot</code> or <code>@swap</code>; a live deployment obtains the execution venue from the selected account credential and resolves the matching product there. Use <code>@venue:market_type</code> only when intentionally pinning a venue route or preserving a venue-specific product returned by the catalog. Once present, that explicit venue is part of the data and execution identity and must not be silently changed.
 
@@ -441,7 +449,7 @@ By default, <code>g</code> survives callbacks in the current process but is rebu
 PERSIST_RUNTIME_STATE = True
 ~~~
 
-The equivalent deployment parameter is <code>persist_runtime_state=true</code>. When enabled, the runtime snapshots supported <code>g</code> values, the last processed bar, schedule clock, client-order statuses, and last exit reasons. Protection-engine state is restored independently. Keep persisted values JSON-like and still reconcile them with real account positions after restart; a snapshot is not an exchange ledger.
+The equivalent deployment parameter is <code>persist_runtime_state=true</code>. It saves supported <code>g</code> values, the schedule clock, client order statuses and last exit reasons. Snapshots independently retain protection state and the last processed bar even when user state is transient. Restoring the same run skips a bar already recorded in the snapshot. Older snapshots may lack this timestamp and an interruption may precede the next checkpoint. Keep persisted values JSON-like, reconcile orders and positions after restart, and use idempotent submissions.
 
 ---
 
@@ -779,7 +787,7 @@ Live execution checks the same protection semantics on an independent price cloc
 
 For live broker equities, this price clock and trading callbacks only evaluate during regular exchange sessions, including holidays, DST, early closes, and lunch breaks. Off-hours quotes do not latch runtime stop-loss/take-profit exits. At reopening, current prices and positions are evaluated again. Never-submitted orders cannot carry across a close or break; they expire locally instead of being replayed at the next open. Broker-accepted orders, native protection, and unknown submission outcomes continue reconciliation. Crypto execution is unchanged.
 
-Equity protection prices must carry the provider's observation time from the current regular-session segment, no more than 90 seconds old and not in the future. This allows minute-bar quote timestamps without treating repeated cache reads as fresh market observations. Missing, expired, or untimed prices cannot trigger automatic exits; the runtime resumes evaluation when usable quotes return. An unchanged price is valid if its observation time is current. Daily equity rebalance price checks use the same rule; historical bars and signal mode are unchanged.
+Equity protection prices must carry the provider's observation time from the current regular-session segment, within `EQUITY_QUOTE_MAX_AGE_MINUTES` and not in the future. Configure this in System Settings → Live Trading: an integer from 1 to 60 minutes, default 16; restart trading/runtime workers after saving. The default accepts 15-minute delayed feeds, whose prices can delay local exits and differ from execution prices. Receipt-cache expiry uses the same equity window; cache hits never renew the provider timestamp. Missing, expired, out-of-session or untimed prices cannot trigger automatic exits; the runtime resumes when usable quotes return. An unchanged price is valid if its timestamp meets the policy. Daily equity rebalance checks use the same rule; historical bars, crypto and signal mode are unchanged.
 
 ---
 
@@ -1066,7 +1074,9 @@ Current live-account boundaries:
 | Exchange equity perpetuals | Binance, OKX, Bitget, Bybit, Gate | <code>stock_perpetual / swap / swap</code>; derivative exposure, Crypto swap direction/leverage rules, and exact native contract required |
 | Binance bStocks | Binance | <code>tokenized_equity / spot / spot</code>; exact catalog symbol such as <code>NVDAB/USDT</code>, ordinary spot order semantics, and no leverage |
 | Unverified exchange equities | HTX | rejected until authoritative product metadata and an execution API family are verified |
-| USStock | Alpaca, IBKR | current broker policy is long-only |
+| USStock | Alpaca, IBKR, Tiger, Webull, Forthright | current broker policy is long-only |
+| HKStock | Tiger, Forthright | long-only |
+| Futures | none | automated strategy execution is disabled; Forthright manual trading only |
 | Other parsed markets | none | backtest/data availability does not imply live support |
 
 Mixed-market live deployment is unsupported. Other markets cannot be forced through a mismatched credential. A live allocation must also keep a compatible quote/settlement currency and API family; do not combine HKD Gate direct equities with USDT equity perpetuals merely because both refer to Hong Kong companies.
@@ -1171,7 +1181,12 @@ Allowed import roots are <code>numpy</code>, <code>pandas</code>, <code>math</co
 
 ### System preset strategy templates
 
-The system preset catalog contains eight CTA templates and four portfolio templates. The one-way dual-moving-average template uses <code>system_seed version=12</code>; the other templates remain at version 11. Presets are examples and the executable baseline for the current recommended Strategy API V2 contract.
+The eight CTA and four portfolio examples use <code>system_seed version=15</code>. Changes apply to new copies. Saved strategies keep their own code and parameters.
+
+The examples were tuned using the 2025-12-17 to 2026-12-17 backtest window. Results over that period are in-sample. Try a different period and include fees and slippage before drawing conclusions. A strategy can lose money or generate no trades.
+
+- CTA targets range from 50% to 75% of equity. The BTC dual moving average uses 4-hour bars. MACD + KDJ uses daily bars. Both A-share examples use <code>000001.SZ</code>. Check that the target amount covers a full lot at the current price.
+- The four portfolios rank a fixed ten-stock U.S. sample weekly. The default target per stock is capped at 15%. They skip adjustments smaller than one share on retained positions and still exit names removed from the selection. Fundamental strategies require data available as of each decision date.
 
 Every system preset must satisfy these rules:
 
@@ -1184,7 +1199,7 @@ Every system preset must satisfy these rules:
 
 Robot templates generate editable Strategy API V2 source. The generated source—not the preview alone—is the deployable contract. Verify it after every manual edit.
 
-Current generated-source contract revisions are <code>GRID_TEMPLATE_VERSION = 6</code> for grid, <code>DCA_TEMPLATE_VERSION = 6</code> for DCA, and <code>ROBOT_TEMPLATE_VERSION = 6</code> for martingale and layered martingale. These constants help diagnose generated source; they do not replace manifest or preflight validation.
+Grid, DCA and both martingale templates generate revision 7. At runtime startup, the executor upgrades recognized revision 6 DCA and martingale callbacks in memory when their function bodies still match the builder. Saved source and customized callbacks stay unchanged. Regenerate a template to backtest the revision 7 logic against an older saved version.
 
 | Template | Trigger and sizing | Current boundary |
 | --- | --- | --- |
@@ -1204,14 +1219,16 @@ DCA rules:
 
 - The interval is measured in elapsed minutes, not “number of K-lines.” The handler can only act when a subscribed bar is processed, so an interval shorter than the source timeframe becomes effective on the next available bar.
 - Each purchase is capped by both per-order percentage and total cycle budget. Optional price filters, take-profit, hard stop, and trailing protection do not remove the need for a maximum order count.
-- A submitted purchase first becomes pending. Only a <code>filled</code> result from <code>get_order_status</code> increments the order count and charges actual filled notional plus fees to cycle spend; calling <code>order_value</code> does not imply a fill.
-- <code>partial</code> remains pending and must not be treated as fully filled. <code>rejected</code>, <code>failed</code>, <code>cancelled/canceled</code>, or <code>expired</code> releases pending state without consuming count or filled budget, and a retry uses a new stable client reference.
+- A partial fill remains pending until the order is terminal. A purchase with fills counts once and consumes executed notional plus fees, including when the remainder is cancelled or expires. A rejection with no fills releases the reference without spending budget or consuming a purchase.
+- The bot waits for a pending close to settle. If a scheduled protection close is rejected while inventory remains, it retries with a new reference on the next eligible bar.
 - Generated DCA source enables <code>PERSIST_RUNTIME_STATE</code>. After an exit, reset the cycle only when the account position is confirmed flat and an explicit exit reason exists; a short position-sync delay must not start a duplicate cycle.
 
 Martingale rules:
 
 - Each level needs a price trigger, planned allocation, maximum attempts, stable client reference, and confirmed-fill transition.
 - Generated martingale and layered-martingale sources enable <code>PERSIST_RUNTIME_STATE</code>. Preserve the recovery and final-sweep logic when editing them.
+- Live entries use the current venue and product price. Spot protections follow the strategy's unqualified position side. Swap protections follow the specific long or short leg. Pending protection exits pause entry callbacks.
+- A batch can include several crossed levels. After a partial cancellation, retries subtract the fills and fees already charged to those levels. The final level uses the remaining cycle budget after fees.
 - A rejected or partial order must not advance a level as if fully filled. After restart, reconcile state with the strategy-owned position before issuing another level or close.
 - Martingale is a high-tail-risk sizing method. Always cap total deployed capital, levels, leverage, stop loss, and restart-after-stop behavior.
 

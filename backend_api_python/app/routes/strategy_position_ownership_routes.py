@@ -10,45 +10,12 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
+from app.services.live_trading.account_positions import persist_fresh_account_mirror as _persist_fresh_account_mirror
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
 
 logger = get_logger(__name__)
-
-
-def _persist_fresh_account_mirror(
-    *,
-    rows,
-    user_id: int,
-    credential_id: int,
-    exchange_id: str,
-    market_type: str,
-) -> None:
-    """Publish a validated live snapshot to the shared L1 account mirror."""
-    from app.services.live_trading.account_positions import (
-        AccountLegSnapshot,
-        sync_account_positions,
-    )
-
-    legs = [
-        AccountLegSnapshot(
-            symbol=str(row.get("symbol") or ""),
-            side=str(row.get("side") or ""),
-            size=float(row.get("size") or 0.0),
-            entry_price=float(row.get("entry_price") or 0.0),
-            mark_price=float(row.get("mark_price") or 0.0),
-            inst_id=str(row.get("inst_id") or ""),
-        )
-        for row in (rows or [])
-    ]
-    sync_account_positions(
-        user_id=int(user_id),
-        credential_id=int(credential_id or 0),
-        exchange_id=str(exchange_id or ""),
-        market_type=str(market_type or "swap"),
-        legs=legs,
-    )
 
 
 def _ownership_context(strategy_id: int, user_id: int) -> Tuple[Dict[str, Any], Dict[str, Any], int, str, set[str]]:
@@ -59,7 +26,7 @@ def _ownership_context(strategy_id: int, user_id: int) -> Tuple[Dict[str, Any], 
     exchange = strategy.get("exchange_config") if isinstance(strategy.get("exchange_config"), dict) else {}
     from app.services.exchange_execution import resolve_exchange_config
     from app.services.live_trading.leg_context import credential_id_from_exchange_config
-    from app.services.live_trading.position_ownership import normalize_market_type
+    from app.services.live_trading.account_positions import account_position_market_type
     from app.services.live_trading.records import strategy_allowed_symbols
 
     resolved = resolve_exchange_config(exchange, user_id=int(user_id))
@@ -68,19 +35,36 @@ def _ownership_context(strategy_id: int, user_id: int) -> Tuple[Dict[str, Any], 
         or credential_id_from_exchange_config(exchange)
         or 0
     )
-    market_type = normalize_market_type(
-        str(trading.get("market_type") or strategy.get("market_type") or resolved.get("market_type") or "swap")
+    market_type = account_position_market_type(
+        str(trading.get("market_type") or strategy.get("market_type") or resolved.get("market_type") or "swap"),
+        str(resolved.get("exchange_id") or ""),
     )
-    if str(resolved.get("exchange_id") or "").lower() == "alpaca":
-        market_type = "spot"
+    if credential_id <= 0:
+        raise ValueError("positionOwnership.snapshotUnavailable")
     allowed = strategy_allowed_symbols(
         {"symbol": strategy.get("symbol"), "trading_config": trading},
         strategy_id=int(strategy_id),
     )
+    exchange_id = str(resolved.get("exchange_id") or "").strip().lower()
+    products = trading.get("instrument_products") or []
+    products = products if isinstance(products, list) else []
+    # Credential-only snapshots do not include independent stock/Reality wallets.
+    if str(resolved.get("api_family") or "").lower() in {"stock", "reality"} or any(
+        isinstance(item, dict) and str(item.get("api_family") or "").lower() in {"stock", "reality"}
+        for item in products
+    ):
+        raise ValueError("positionOwnership.snapshotUnavailable")
+    # Crypto wallet rows currently use a USDT display pair for each base asset.
+    # Reusing them for other quote pairs could double-count shared inventory.
+    if market_type == "spot" and exchange_id in {
+        "binance", "binanceusdm", "binancefutures", "okx", "okex", "bitget", "bybit", "gate", "gateio", "htx",
+    }:
+        if any("/" in symbol and symbol.upper().split("/", 1)[1].split("@", 1)[0] != "USDT" for symbol in allowed):
+            raise ValueError("positionOwnership.snapshotUnavailable")
     return strategy, resolved, credential_id, market_type, allowed
 
 
-def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False):
+def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False, review: bool = False):
     strategy, resolved, credential_id, market_type, allowed = _ownership_context(strategy_id, user_id)
     from app.services.live_trading.account_positions import (
         list_account_positions,
@@ -96,6 +80,8 @@ def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False)
 
     snapshot = {}
     snapshot_started_at = 0.0
+    if review and strategy.get("execution_mode") != "live":
+        raise ValueError("positionOwnership.invalidRepairRequest")
     if fresh and str(strategy.get("execution_mode") or "").lower() == "live":
         from app.services.live_trading.account_snapshot import fetch_account_snapshot
         from app.services.live_trading.account_positions import snapshot_rows_to_account_legs
@@ -105,14 +91,19 @@ def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False)
         if snapshot.get("error") or snapshot.get("partial") or snapshot.get("warnings"):
             raise ValueError("positionOwnership.snapshotUnavailable")
         bucket = "spot_positions" if market_type == "spot" else "swap_positions"
-        account_rows = snapshot_rows_to_account_legs(snapshot.get(bucket) or [])
-        _persist_fresh_account_mirror(
-            rows=account_rows,
-            user_id=int(user_id),
-            credential_id=credential_id,
-            exchange_id=str(resolved.get("exchange_id") or ""),
-            market_type=market_type,
-        )
+        if not isinstance(snapshot.get(bucket), list):
+            raise ValueError("positionOwnership.snapshotUnavailable")
+        account_rows = snapshot_rows_to_account_legs(snapshot[bucket], strict=True)
+        if any(row["market_type"] != market_type for row in account_rows):
+            raise ValueError("positionOwnership.snapshotUnavailable")
+        if not review:
+            _persist_fresh_account_mirror(
+                rows=account_rows,
+                user_id=int(user_id),
+                credential_id=credential_id,
+                exchange_id=str(resolved.get("exchange_id") or ""),
+                market_type=market_type,
+            )
     else:
         if str(strategy.get("execution_mode") or "").lower() == "live":
             sync_strategy_positions_from_exchange(int(strategy_id))
@@ -142,7 +133,7 @@ def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False)
         allocated_rows=allocated_rows,
         reservation_rows=reservations,
     )
-    if snapshot_started_at > 0:
+    if snapshot_started_at > 0 and not review:
         refresh_recorded_ownership_states(
             user_id=int(user_id),
             credential_id=credential_id,
@@ -156,7 +147,8 @@ def _load_ownership_rows(strategy_id: int, user_id: int, *, fresh: bool = False)
         "credential_id": credential_id,
         "market_type": market_type,
         "allowed": allowed_canonical,
-        "open_orders": snapshot.get("open_orders") or [],
+        "open_orders": snapshot.get("open_orders"),
+        "snapshot_venue": snapshot.get("exchange_id"),
     }
 
 
@@ -222,10 +214,24 @@ def repair_position_ownership_route():
         return jsonify({"code": 0, "msg": "positionOwnership.invalidRepairRequest", "data": None}), 400
     try:
         with _repair_guard(strategy_id, int(g.user_id), symbol):
-            rows, context = _load_ownership_rows(strategy_id, int(g.user_id), fresh=True)
             from app.services.live_trading.position_ownership import canonical_symbol, repair_position_ownership
 
             wanted = canonical_symbol(symbol)
+            if action == "reconcile_external_close":
+                from app.services.live_trading.external_close_review import ReviewBlocked, review_external_close
+
+                rows, context = _load_ownership_rows(strategy_id, int(g.user_id), fresh=True, review=True)
+                if wanted not in context["allowed"]:
+                    return jsonify({"code": 0, "msg": "positionOwnership.symbolNotOwned", "data": None}), 409
+                try:
+                    result = review_external_close(
+                        strategy_id=strategy_id, user_id=int(g.user_id), rows=rows, context=context,
+                        symbol=wanted, side=side,
+                    )
+                except ReviewBlocked as exc:
+                    result = {"status": "needs_review", "reason": exc.public_reason}
+                return jsonify({"code": 1, "msg": "success", "data": result})
+            rows, context = _load_ownership_rows(strategy_id, int(g.user_id), fresh=True)
             if str(context["exchange"].get("exchange_id") or "").lower() == "alpaca":
                 orders = context.get("open_orders") or []
                 if len(orders) >= 500 or any(canonical_symbol(row.get("symbol")) == wanted for row in orders):
