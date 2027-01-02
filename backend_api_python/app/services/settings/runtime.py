@@ -13,6 +13,7 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 _PROCESS_OWNED_ENV_KEYS = (
+    "EQUITY_QUOTE_MAX_AGE_MINUTES",
     # Security roots must remain identical for every worker until the process
     # group is restarted. Rotating either key in just the worker that handled a
     # settings request makes JWTs or encrypted credentials unreadable by the
@@ -25,6 +26,9 @@ _PROCESS_OWNED_ENV_KEYS = (
     "STRATEGY_EVALUATOR_THREADS",
     "SHARED_PUBLIC_MARKET_FEED_ENABLED",
     "SHARED_PUBLIC_MARKET_FALLBACK_TTL_SEC",
+    "QD_REST_FALLBACK_WORKERS",
+    "QD_REST_FALLBACK_TIMEOUT_SEC",
+    "QD_REST_FALLBACK_RETRY_SEC",
     "BAR_CLOSE_EVENT_SCHEDULER_ENABLED",
     "BAR_CLOSE_EVENT_GRACE_SEC",
     "BAR_EVENT_FALLBACK_WAKE_SEC",
@@ -50,6 +54,7 @@ def reload_runtime_env() -> None:
         for key in _PROCESS_OWNED_ENV_KEYS
         if key in os.environ
     }
+    process_owned.setdefault("EQUITY_QUOTE_MAX_AGE_MINUTES", "16")
 
     load_dotenv(ENV_FILE_PATH, override=True)
     # Runtime topology belongs to the process supervisor (Docker/systemd), not

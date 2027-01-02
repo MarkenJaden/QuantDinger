@@ -1,5 +1,7 @@
 """Regression tests for bounded Copilot memory and research orchestration."""
 
+import json
+
 from app.routes import ai_chat
 from app.routes.ai_chat import (
     _build_comparison_snapshots,
@@ -19,6 +21,28 @@ from app.services.ai_copilot_context import (
     select_relevant_memories,
 )
 from app.services.ai_copilot_store import get_report_message
+
+
+def test_recorded_quote_source_stays_with_its_assistant_turn():
+    snapshot = {
+        "market": "Crypto",
+        "symbol": "BTC/USDT",
+        "generated_at_utc": "2026-12-08T06:00:00+00:00",
+        "price": {"last": 47691.4, "source": "ticker"},
+    }
+    action = ai_chat._agent_usage_action({}, {"market_snapshot": snapshot}, "en-US")
+    history = [
+        {"role": "user", "content": "Price?", "actions_json": json.dumps([action])},
+        {"role": "assistant", "content": "BTC/USDT was 47691.4.", "actions_json": json.dumps([action])},
+    ]
+    messages = _build_llm_messages(history, "Which tool did you use?", [], {}, "en-US", "general", json_response=False)
+
+    assert "market_data.lookup" not in messages[1]["content"]
+    assert '"tool":"market_data.lookup"' in messages[2]["content"]
+    assert '"source":"ticker"' in messages[2]["content"]
+    assert '"snapshot_at_utc":"2026-12-08T06:00:00+00:00"' in messages[2]["content"]
+    assert "cite the exact tool ID" in messages[0]["content"]
+    assert "BTC/USDT prices are in USDT" in messages[0]["content"]
 
 
 class _RecordingCursor:
@@ -111,7 +135,7 @@ def test_long_conversation_is_bounded_and_keeps_latest_turns():
 
 def test_summary_keeps_constraints_but_masks_stale_numbers():
     summary = merge_session_summary(
-        {},
+        {"stable_constraints": ["我只做日线，不要追高"]},
         [{"role": "user", "content": "我只做日线，不要追高；MSFT 现在价格 500.25"}],
         "继续按这个风险偏好分析",
         {"market": "USStock", "symbol": "MSFT", "research_mode": "diagnosis"},
@@ -285,6 +309,7 @@ def test_single_explicit_symbol_fetches_message_target_not_stale_ui_selection(mo
         "market": "USStock",
         "symbol": "TSLA",
         "user_message": "MSFT 4小时 MACD 金叉了吗？",
+        "agent_intent": {"entities": {"metrics": ["macd"], "analysis_timeframes": ["4H"]}},
         "intent": "market_analysis",
         "language": "zh-CN",
     })
@@ -365,6 +390,7 @@ def test_shareholder_chart_question_loads_reported_ownership_without_market_snap
 
     research = _build_research_context({
         "user_message": "给我画个 tsla 十大股东的饼图",
+        "agent_intent": {"entities": {"research_domains": ["ownership"], "visualization_requested": True}},
         "intent": "market_analysis",
         "language": "zh-CN",
     })
@@ -396,6 +422,7 @@ def test_shareholder_followup_uses_selected_us_stock_context(monkeypatch):
         "market": "USStock",
         "symbol": "TSLA",
         "user_message": "公司披露的实盘股东",
+        "agent_intent": {"entities": {"research_domains": ["ownership"], "visualization_requested": True}},
         "intent": "market_analysis",
         "language": "zh-CN",
     })
@@ -406,7 +433,7 @@ def test_shareholder_followup_uses_selected_us_stock_context(monkeypatch):
 
 def test_retry_followup_inherits_ownership_domain_and_chart_request():
     plan = ai_chat._normalize_agent_intent(
-        {"intent": "general", "entities": {}},
+        {"intent": "general", "entities": {"research_domains": ["ownership"], "visualization_requested": True}},
         "重新查询",
         False,
         {
@@ -597,7 +624,9 @@ def test_incomplete_comparison_is_explicit_and_blocks_ranking(monkeypatch):
 def test_daily_comparison_uses_minimal_snapshot_profile():
     options = _comparison_snapshot_options(
         "比较 BTC/USDT、ETH/USDT、SOL/USDT 最近 5 天收益和波动率",
-        {"exchange_id": "gate", "market_type": "spot"},
+        {"exchange_id": "gate", "market_type": "spot", "agent_intent": {
+            "entities": {"metrics": ["returns", "realized_volatility"], "analysis_timeframes": ["1D"]},
+        }},
     )
     assert options["snapshot_timeframes"] == ["1D"]
     assert options["snapshot_limit"] == 31

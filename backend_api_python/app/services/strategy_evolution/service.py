@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import hashlib
 import math
 from typing import Any
 
+from app.utils.flags import parse_flag
 from app.services.backtest_limits import BacktestRangeLimitError
 from app.services.script_source import get_script_source_service
 from app.services.strategy_v2 import StrategyV2BacktestService
@@ -14,24 +16,34 @@ from app.services.strategy_v2.contract import inspect_strategy_v2
 from .constraints import discover_parameter_constraints
 from .engine import StrategyEvolutionEngine, parameter_lookback_bars
 from .evaluator import PreparedEvolutionEvaluator
-from .models import EvolutionConfig, SearchParameter
+from .models import MAX_SEARCH_PARAMETERS, EvolutionConfig, SearchParameter
 from .parameter_space import adapt_source_for_parameters, build_parameter_space
 from .search import ParameterSampler
-from .walk_forward import build_walk_forward_plan, walk_forward_requirements
+from .walk_forward import build_evaluation_plan, walk_forward_requirements
+from app.services.ai_token_meter import billable_task
 
 
 class StrategyEvolutionService:
     def __init__(self, *, backtest_service: StrategyV2BacktestService | None = None) -> None:
         self.backtest_service = backtest_service or StrategyV2BacktestService()
 
-    def run(self, *, user_id: int, payload: dict[str, Any], on_progress=None) -> dict[str, Any]:
-        source_id = _positive_int(payload.get("sourceId"))
+    @staticmethod
+    def require_source(user_id: int, value: Any) -> tuple[int, dict[str, Any]]:
+        source_id = _positive_int(value)
         if not source_id:
             raise ValueError("strategyEvolution.sourceRequired")
         source = get_script_source_service().get_source(source_id, user_id=user_id)
         if not source:
             raise ValueError("strategyEvolution.sourceNotFound")
+        return source_id, source
+
+    @billable_task("strategy_evolution")
+    def run(self, *, user_id: int, payload: dict[str, Any], on_progress=None) -> dict[str, Any]:
+        source_id, source = self.require_source(user_id, payload.get("sourceId"))
         code = str(source.get("code") or "").strip()
+        source_hash = hashlib.sha256(str(source.get("code") or "").encode()).hexdigest()
+        if payload.get("sourceHash") and payload["sourceHash"] != source_hash:
+            raise ValueError("evolutionAi.sourceChanged")
         if not code:
             raise ValueError("strategyEvolution.sourceCodeRequired")
         start_date = _date(payload.get("startDate"), "strategyEvolution.startDateRequired")
@@ -42,11 +54,13 @@ class StrategyEvolutionService:
         code = adapt_source_for_parameters(code, parameter_rows)
         constraints = discover_parameter_constraints(code, {item.name for item in parameters})
         initial_capital = max(10.0, float(payload.get("initialCapital") or 10_000))
-        leverage_enabled = bool(payload.get("leverageEnabled", False))
-        leverage = max(1.0, float(payload.get("leverage") or 1.0))
+        leverage_enabled = parse_flag(payload.get("leverageEnabled"))
+        leverage = max(1.0, float(payload.get("leverage") or 1.0)) if leverage_enabled else 1.0
         commission = max(0.0, min(1.0, float(payload.get("commission") or 0.0)))
         slippage = max(0.0, min(1.0, float(payload.get("slippage") or 0.0)))
 
+        if on_progress:
+            on_progress({"phase": "preparing", "completed": 0, "total": config.trials})
         if isinstance(self.backtest_service, StrategyV2BacktestService):
             evaluate = PreparedEvolutionEvaluator(
                 backtest_service=self.backtest_service,
@@ -79,6 +93,12 @@ class StrategyEvolutionService:
                 )
                 return segment_result
 
+        advisor = None
+        if config.method == "ai":
+            from .advisor import EvolutionAdvisor
+            advisor = EvolutionAdvisor(user_id=user_id, code=code,
+                                       goal=f"Objective: {config.objective}. {str(payload.get('goal') or '')[:1800]}", locale=payload.get("locale"),
+                                       evaluation_mode=config.evaluation_mode)
         result = StrategyEvolutionEngine(evaluate).run(
             parameters=parameters,
             config=config,
@@ -88,17 +108,14 @@ class StrategyEvolutionService:
             slippage=slippage,
             constraints=constraints,
             on_progress=on_progress,
+            advisor=advisor,
+            baseline_params={item["name"]: item["default"] for item in build_parameter_space(source)["parameters"] if item.get("default") is not None},
         )
-        result["source"] = {"id": source_id, "name": str(source.get("name") or "")}
+        result["source"] = {"id": source_id, "name": str(source.get("name") or ""), "codeHash": source_hash}
         return result
 
     def preflight(self, *, user_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-        source_id = _positive_int(payload.get("sourceId"))
-        if not source_id:
-            raise ValueError("strategyEvolution.sourceRequired")
-        source = get_script_source_service().get_source(source_id, user_id=user_id)
-        if not source:
-            raise ValueError("strategyEvolution.sourceNotFound")
+        source_id, source = self.require_source(user_id, payload.get("sourceId"))
         code = str(source.get("code") or "").strip()
         if not code:
             raise ValueError("strategyEvolution.sourceCodeRequired")
@@ -113,6 +130,7 @@ class StrategyEvolutionService:
             raise ValueError("strategyEvolution.parametersRequired")
         code = adapt_source_for_parameters(code, parameter_rows)
         manifest = inspect_strategy_v2(code).manifest
+        leverage_enabled = parse_flag(payload.get("leverageEnabled"))
         try:
             evaluator = PreparedEvolutionEvaluator(
                 backtest_service=self.backtest_service,
@@ -121,8 +139,8 @@ class StrategyEvolutionService:
                 start_date=start_date,
                 end_date=end_date,
                 initial_capital=max(10.0, float(payload.get("initialCapital") or 10_000)),
-                leverage_enabled=bool(payload.get("leverageEnabled", False)),
-                leverage=max(1.0, float(payload.get("leverage") or 1.0)),
+                leverage_enabled=leverage_enabled,
+                leverage=max(1.0, float(payload.get("leverage") or 1.0)) if leverage_enabled else 1.0,
                 source_id=source_id,
                 strategy_name=str(source.get("name") or ""),
                 candidate_limit=8 if manifest.strategy_type == "portfolio" else None,
@@ -150,6 +168,7 @@ class StrategyEvolutionService:
             parameter_lookback_bars(parameters),
         )
         requirements = walk_forward_requirements(
+            evaluation_mode=config.evaluation_mode,
             warmup_bars=warmup_bars,
             embargo_bars=config.embargo_bars,
             blind_ratio=config.blind_ratio,
@@ -182,17 +201,15 @@ class StrategyEvolutionService:
             suggested_start_date = (end_date.date() - timedelta(days=recommended_days - 1)).isoformat()
         plan = None
         if bar_sufficient:
-            plan = build_walk_forward_plan(
+            plan = build_evaluation_plan(
                 start_date,
                 end_date,
-                folds=config.folds,
-                train_ratio=config.train_ratio,
-                blind_ratio=config.blind_ratio,
+                config=config,
                 observations=observations,
                 warmup_bars=warmup_bars,
-                embargo_bars=config.embargo_bars,
             ).metadata()
         return {
+            "evaluationMode": config.evaluation_mode,
             "sufficient": sufficient,
             "barSufficient": bar_sufficient,
             "symbolCoverageSufficient": symbol_coverage_sufficient,
@@ -219,9 +236,7 @@ class StrategyEvolutionService:
 
     @staticmethod
     def parameter_space(*, user_id: int, source_id: int) -> dict[str, Any]:
-        source = get_script_source_service().get_source(source_id, user_id=user_id)
-        if not source:
-            raise ValueError("strategyEvolution.sourceNotFound")
+        _, source = StrategyEvolutionService.require_source(user_id, source_id)
         return build_parameter_space(source)
 
     @staticmethod
@@ -238,9 +253,10 @@ class StrategyEvolutionService:
             search_space_size,
         )
         fold_runs = trial_count
-        baseline_is_cached = config.blind_ratio > 0 and 1.0 in config.cost_multipliers
+        has_blind = config.evaluation_mode == "segmented" and config.blind_ratio > 0
+        baseline_is_cached = (config.evaluation_mode == "full" or has_blind) and 1.0 in config.cost_multipliers
         stress_runs = len(config.cost_multipliers) - (1 if baseline_is_cached else 0)
-        total_runs = fold_runs + stress_runs + (1 if config.blind_ratio > 0 else 0)
+        total_runs = fold_runs + stress_runs + 1 + (2 if has_blind else 0)
         universe_size = max(1, min(5000, int(payload.get("universeSize") or 1)))
         relative_units = total_runs * universe_size
         tier = "low" if relative_units < 500 else "medium" if relative_units < 5000 else "high"
@@ -256,8 +272,9 @@ class StrategyEvolutionService:
             "coveragePercent": round((trial_count / search_space_size) * 100.0, 4) if search_space_size else 0.0,
             "minimumRecommendedTrials": minimum_recommended_trials,
             "sampleSufficient": trial_count >= minimum_recommended_trials,
-            "folds": config.folds,
-            "walkForwardMode": "singlePass",
+            "folds": config.folds if config.evaluation_mode == "segmented" else 0,
+            "evaluationMode": config.evaluation_mode,
+            "walkForwardMode": "singlePass" if config.evaluation_mode == "segmented" else "none",
             "monteCarloPaths": config.monte_carlo_paths,
             "isUpperBound": False,
         }
@@ -275,6 +292,8 @@ class StrategyEvolutionService:
             if raw is None
             else (raw or [])
         )
+        if len(requested) > MAX_SEARCH_PARAMETERS:
+            raise ValueError("strategyEvolution.parameterLimitExceeded")
         output: list[dict[str, Any]] = []
         for item in requested:
             name = str(item.get("name") or "")
@@ -313,6 +332,8 @@ class StrategyEvolutionService:
 
 
 def _recommended_trial_floor(method: str, parameter_count: int, search_space_size: int) -> int:
+    if method == "ai":
+        return min(search_space_size, max(16, parameter_count * 4))
     if method == "grid":
         return min(search_space_size, 300)
     if method == "random":

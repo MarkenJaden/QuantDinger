@@ -15,6 +15,7 @@ import re
 import time
 from typing import Any, Dict, List
 from flask import Response, g, jsonify, request, send_from_directory
+from app.utils.flags import read_flag
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 
 from app.utils.db import get_db_connection
@@ -28,7 +29,6 @@ from app.services.ai_authoring_intent import resolve_authoring_intent
 from app.services.indicator_ai_generation import generate_indicator_code_candidate
 from app.services.indicator_ai_workspace import (
     begin_turn as begin_indicator_ai_turn,
-    classify_indicator_ai_intent,
     clear_workspace as clear_indicator_ai_workspace,
     complete_discussion_turn as complete_indicator_ai_discussion_turn,
     complete_turn as complete_indicator_ai_turn,
@@ -42,7 +42,7 @@ from app.services.indicator_versions import (
     list_versions as list_indicator_code_versions,
     restore_version as restore_indicator_code_version,
 )
-from app.utils.auth import login_required
+from app.utils.auth import login_required, verify_token
 from app.services.indicator_validation import (
     generate_mock_df,
     indicator_debug_summary,
@@ -398,7 +398,12 @@ def save_indicator():
         code = data.get("code") or ""
         name = (data.get("name") or "").strip()
         description = (data.get("description") or "").strip()
-        publish_to_community = 1 if data.get("publishToCommunity") or data.get("publish_to_community") else 0
+        try:
+            publish_to_community = int(read_flag(data, "publishToCommunity", "publish_to_community"))
+            vip_free = read_flag(data, "vipFree", "vip_free")
+            code_hidden = read_flag(data, "hideCode", "hide_code", "codeHidden", "code_hidden")
+        except ValueError:
+            return jsonify({"code": 0, "msg": "Invalid or conflicting boolean publication settings.", "data": None}), 400
         if publish_to_community:
             from app.services.settings.capabilities import is_marketplace_enabled
             if not is_marketplace_enabled():
@@ -408,8 +413,6 @@ def save_indicator():
             or data.get("allow_empty_draft") is True
         )
         pricing_type = (data.get("pricingType") or data.get("pricing_type") or "free").strip() or "free"
-        vip_free = bool(data.get("vipFree") or data.get("vip_free"))
-        code_hidden = bool(data.get("hideCode") or data.get("hide_code") or data.get("codeHidden") or data.get("code_hidden"))
         try:
             price = float(data.get("price") or 0)
         except Exception:
@@ -789,14 +792,53 @@ def upload_indicator_preview_image():
 
 @indicator_blp.route("/preview-images/<filename>", methods=["GET"])
 def get_indicator_preview_image(filename: str):
-    """Serve generated marketplace preview images."""
+    """Serve only the current preview of a visible indicator."""
+    match = re.fullmatch(r"u([1-9][0-9]*)-i([1-9][0-9]*)-[0-9a-f]{16}\.(jpg|png|webp)", filename)
+    image_url = f"/api/indicator/preview-images/{filename}"
+    row = None
+    if match:
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT user_id, publish_to_community, review_status
+                    FROM qd_indicator_codes
+                    WHERE id = ? AND user_id = ? AND preview_image = ?
+                      AND (is_buy IS NULL OR is_buy = 0)
+                    """,
+                    (int(match.group(2)), int(match.group(1)), image_url),
+                )
+                row = cur.fetchone()
+                cur.close()
+        except Exception:
+            logger.exception("Unable to authorize indicator preview")
+            return jsonify(code=0, msg="Preview temporarily unavailable", data=None), 503, {
+                "Cache-Control": "no-store",
+            }
+
+    allowed = bool(row and row.get('publish_to_community') and row.get('review_status') in (None, '', 'approved'))
+    if row and not allowed:
+        parts = request.headers.get('Authorization', '').split()
+        payload = verify_token(parts[1]) if len(parts) == 2 and parts[0].lower() == 'bearer' else None
+        allowed = bool(payload and (
+            payload.get('user_id') == row.get('user_id')
+            or payload.get('_verified_user_role') == 'admin'
+        ))
+    if not allowed:
+        return jsonify(code=0, msg="Preview not found", data=None), 404, {
+            "Cache-Control": "no-store", "Vary": "Authorization",
+        }
+
     response = send_from_directory(
         str(preview_image_root()),
         filename,
-        conditional=True,
-        max_age=86400,
+        conditional=False,
+        etag=False,
+        max_age=0,
     )
-    response.headers["Cache-Control"] = "public, max-age=86400, immutable"
+    response.headers["Cache-Control"] = "private, no-store"
+    response.vary.add("Authorization")
     return response
 
 
@@ -901,7 +943,6 @@ def ai_generate():
             asset_kind="chart_indicator",
             existing_code=existing,
             recent_messages=intent_messages,
-            fallback_classifier=classify_indicator_ai_intent,
         )
         resolved_interaction_mode = str(intent_decision["intent"])
         logger.info(
@@ -920,7 +961,7 @@ def ai_generate():
         from app.services.llm import LLMService
 
         llm = LLMService()
-        if not llm.get_api_key():
+        if not llm.is_configured():
             return _indicator_discussion_fallback(existing, context, lang)
 
         discussion_system = """You are QuantDinger's indicator-code reviewer.
@@ -1037,8 +1078,7 @@ If the question actually requests a code modification, explain what should chang
 
         llm = LLMService()
         current_model = llm.get_code_generation_model()
-        current_api_key = llm.get_api_key()
-        if not current_api_key:
+        if not llm.is_configured():
             return bad_code
 
         issues_text = _format_validation_issues(validation)
@@ -1181,22 +1221,10 @@ If the question actually requests a code modification, explain what should chang
 
     # Capture user_id before generator runs (generator executes outside request context)
     user_id = g.user_id
+    from flask import stream_with_context
+    @stream_with_context
     def stream():
         nonlocal workspace_context
-        from app.services.billing_service import get_billing_service
-        billing = get_billing_service()
-        billing_feature = "ai_copilot_chat" if resolved_interaction_mode == "discussion" else "ai_code_gen"
-        ok, msg = billing.check_and_consume(
-            user_id=user_id,
-            feature=billing_feature,
-            reference_id=f"{billing_feature}_{user_id}_{int(time.time())}"
-        )
-        if not ok:
-            error_msg = f"Insufficient credits: {msg}" if msg else _indicator_ai_text("insufficient_credits", lang)
-            yield "data: " + _sse_json({"error": error_msg}) + "\n\n"
-            yield "data: [DONE]\n\n"
-            return
-
         if source == "indicator_ide" and indicator_id not in (None, ""):
             try:
                 workspace_context = begin_indicator_ai_turn(

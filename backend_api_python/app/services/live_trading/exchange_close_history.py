@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from app.services.live_trading.binance import BinanceFuturesClient
@@ -18,13 +20,13 @@ from app.services.alpaca_trading import AlpacaClient
 from app.services.ibkr_trading import IBKRClient
 from app.services.live_trading.symbols import (
     to_binance_futures_symbol,
-    to_bitget_um_symbol,
     to_gate_currency_pair,
     to_htx_contract_code,
     to_okx_spot_inst_id,
     to_okx_swap_inst_id,
 )
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 from app.utils.trade_close_reason import (
     EXCHANGE_ADL,
     EXCHANGE_LIQUIDATION,
@@ -114,7 +116,8 @@ def _fill(
     amount = abs(_number(qty))
     px = _number(price)
     closed = _timestamp(closed_at)
-    if not fid or amount <= 0 or px <= 0 or closed is None:
+    if (not fid or amount <= 0 or px <= 0 or closed is None
+            or not all(math.isfinite(n) for n in (amount, px, _number(fee)))):
         return None
     return {
         "exchange_fill_id": fid,
@@ -131,26 +134,30 @@ def _fill(
 
 def _forced_reason(row: Dict[str, Any]) -> str:
     """Normalize venue-specific forced-close markers without guessing from PnL."""
-    values = " ".join(
-        str(row.get(key) or "").strip().lower()
-        for key in (
-            "autoCloseType",
-            "execType",
-            "tradeSide",
-            "closeType",
-            "reason",
-            "type",
-            "clientOrderId",
-            "clientOid",
-            "text",
-        )
-    )
-    compact = values.replace("_", "").replace("-", "").replace(" ", "")
-    if "adl" in compact:
+    # Only semantic venue fields are evidence; custom order IDs are not.
+    values = [
+        str(row.get(key) or "").strip().lower().replace("-", "_").replace(" ", "_")
+        for key in ("autoCloseType", "execType", "tradeSide", "closeType", "reason", "type")
+    ]
+    if any("adl" in value.split("_") or value.replace("_", "") in {"adltrade", "autodeleveraging"}
+           for value in values):
         return EXCHANGE_ADL
-    if any(token in compact for token in ("liquidat", "busttrade", "forcedclose", "forceclose", "autoclose")):
+    if any(token in value.replace("_", "") for value in values
+           for token in ("liquidat", "busttrade", "forcedclose", "forceclose", "autoclose")):
         return EXCHANGE_LIQUIDATION
     return EXCHANGE_NATIVE_CLOSE
+
+
+def _gate_forced_reason(row: Dict[str, Any]) -> str:
+    # Gate reserves these text values; user text must start with "t-".
+    text = str(row.get("text") or "").strip().lower()
+    if text == "auto_deleveraging":
+        return EXCHANGE_ADL
+    if text in {
+        "liquidation", "pm_liquidate", "comb_margin_liquidate", "scm_liquidate", "insurance",
+    } or text.startswith(("liq-", "hedge-liq-")):
+        return EXCHANGE_LIQUIDATION
+    return _forced_reason(row)
 
 
 def _binance_rows(client: Any, symbol: str, side: str) -> List[Dict[str, Any]]:
@@ -327,12 +334,34 @@ def _gate_rows(client: Any, symbol: str, side: str) -> List[Dict[str, Any]]:
             fee=row.get("fee"),
             fee_ccy=row.get("fee_currency") or "USDT",
             closed_at=row.get("create_time_ms") or row.get("time_ms") or row.get("create_time") or row.get("time"),
-            reason=_forced_reason(row),
+            reason=_gate_forced_reason(row),
             exchange_order_id=row.get("order_id") or row.get("orderId"),
             client_order_id=row.get("text") or row.get("client_order_id"),
         )
         if item:
             output.append(item)
+    return output
+
+
+def _gate_flash_rows(client: GateSpotClient, symbol: str) -> List[Dict[str, Any]]:
+    base, quote = to_gate_currency_pair(symbol).split("_")
+    rows = client._order_trade_rows("/api/v4/flash_swap/orders", {
+        "sell_currency": base, "buy_currency": quote, "status": 1,
+    })
+    output = []
+    for row in rows:
+        if (str(row.get("status")) != "1" or row.get("sell_currency") != base
+                or row.get("buy_currency") != quote):
+            continue
+        sold, received = _number(row.get("sell_amount")), _number(row.get("buy_amount"))
+        if not row.get("id") or sold <= 0 or received <= 0:
+            raise ValueError("invalid_flash_swap")
+        identity = f"gate:flash:{row['id']}"
+        item = _fill(fill_id=identity, exchange_order_id=identity, qty=sold,
+                     price=received / sold, fee_ccy=quote, closed_at=row.get("create_time"))
+        if not item:
+            raise ValueError("invalid_flash_swap")
+        output.append(item)
     return output
 
 
@@ -403,7 +432,7 @@ def _okx_rows(
         if newest is None or (closed and closed > newest):
             newest = closed
             close_type = str(row.get("type") or "")
-            reason = EXCHANGE_LIQUIDATION if close_type in {"3", "4"} else EXCHANGE_ADL if close_type == "5" else EXCHANGE_NATIVE_CLOSE
+            reason = EXCHANGE_LIQUIDATION if close_type in {"3", "4"} else EXCHANGE_ADL if close_type in {"5", "6"} else EXCHANGE_NATIVE_CLOSE
     for item in output:
         item["close_reason"] = reason
     return output
@@ -455,7 +484,7 @@ def _htx_rows(client: HtxClient, symbol: str, side: str, market_type: str) -> Li
             price=price,
             fee=row.get("trade_fee") or row.get("filled-fees") or row.get("fee"),
             fee_ccy=row.get("fee-currency") or row.get("fee_asset") or "USDT",
-            closed_at=row.get("created_at") or row.get("created-at") or row.get("ts"),
+            closed_at=row.get("create_date") or row.get("created_at") or row.get("created-at") or row.get("ts"),
             reason=_forced_reason(row),
             exchange_order_id=row.get("order_id") or row.get("order-id") or row.get("orderId"),
             client_order_id=row.get("client_order_id") or row.get("client-order-id"),
@@ -525,6 +554,53 @@ def _ibkr_rows(client: IBKRClient, symbol: str, side: str) -> List[Dict[str, Any
     return output
 
 
+def _equity_rows(client: Any, symbol: str, side: str, venue: str) -> List[Dict[str, Any]]:
+    from app.services.openapi_brokers.symbols import equity_symbol
+
+    wanted = equity_symbol(symbol)
+    market = "HKStock" if wanted.endswith(".HK") else "USStock"
+    currency = "HKD" if market == "HKStock" else "USD"
+    if venue == "forthright":
+        if client.is_futures:
+            return []
+        rows = client.get_transactions(symbol=wanted, limit=500)
+    elif venue == "tiger":
+        rows = client.get_transactions(symbol=wanted, limit=100)
+    else:
+        rows = client.get_orders(status="all", limit=100, symbol=wanted, raise_on_error=True)
+    if not isinstance(rows, list) or len(rows) >= (500 if venue == "forthright" else 100):
+        raise ValueError("incomplete_broker_history")
+    output = []
+    for row in rows:
+        if (equity_symbol(row.get("symbol"), market) != wanted
+                or str(row.get("side")).lower() != ("sell" if side == "long" else "buy")):
+            continue
+        if str(row.get("currency") or currency).upper() != currency:
+            raise ValueError("broker_currency_mismatch")
+        if _number(row.get("filled_qty")) <= 0:
+            continue
+        if venue != "tiger" and row.get("status") != "filled":
+            raise ValueError("ambiguous_broker_fill")
+        timestamp = row.get("filled_at") or row.get("filled_time") or row.get("filled_time_at")
+        order_id = row.get("order_id") or row.get("id")
+        if venue == "forthright":
+            if row.get("market") != market:
+                raise ValueError("broker_market_mismatch")
+            local = datetime.fromisoformat(str(timestamp))
+            timestamp = local if local.tzinfo else local.replace(tzinfo=ZoneInfo("Asia/Hong_Kong"))
+        item = _fill(
+            fill_id=row.get("id") if venue in ("forthright", "tiger") else order_id,
+            qty=row.get("filled_qty"), price=row.get("filled_avg_price"),
+            fee=row.get("commission") or row.get("fee_amount") or 0,
+            fee_ccy=row.get("commission_ccy") or row.get("fee_currency") or currency,
+            closed_at=timestamp, exchange_order_id=order_id, client_order_id=row.get("client_order_id"),
+        )
+        if not order_id or not item:
+            raise ValueError("incomplete_broker_fill")
+        output.append(item)
+    return output
+
+
 def _select_exact_close(
     rows: Iterable[Dict[str, Any]],
     *,
@@ -576,6 +652,7 @@ def _select_exact_close(
     }
 
 
+@request_priority()
 def resolve_exchange_external_close(
     client: Any,
     *,
@@ -586,11 +663,14 @@ def resolve_exchange_external_close(
     market_type: str,
     is_recorded: Callable[[str], bool],
     is_managed_order: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    review_venue: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Return an exact, idempotent set of close fills for one flat account leg."""
     mt = "spot" if str(market_type or "").lower() == "spot" else "swap"
     try:
-        if isinstance(client, AlpacaClient):
+        if review_venue in {"forthright", "tiger", "webull"}:
+            rows = _equity_rows(client, symbol, side, review_venue)
+        elif isinstance(client, AlpacaClient):
             rows = _alpaca_rows(client, symbol, side, opened_after)
         elif isinstance(client, IBKRClient):
             rows = _ibkr_rows(client, symbol, side)
@@ -602,6 +682,8 @@ def resolve_exchange_external_close(
             rows = _bitget_rows(client, symbol, side, mt)
         elif isinstance(client, (GateUsdtFuturesClient, GateSpotClient)):
             rows = _gate_rows(client, symbol, side)
+            if review_venue and isinstance(client, GateSpotClient) and side == "long":
+                rows.extend(_gate_flash_rows(client, symbol))
         elif isinstance(client, OkxClient):
             rows = _okx_rows(client, symbol, side, mt, opened_after)
         elif isinstance(client, HtxClient):

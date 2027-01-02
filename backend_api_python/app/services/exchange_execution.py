@@ -13,6 +13,7 @@ import json
 from typing import Any, Dict
 
 from app.utils.db import get_db_connection
+from app.utils.db_postgres import order_step_connection
 from app.utils.logger import get_logger
 from app.utils.credential_crypto import decrypt_credential_blob
 from app.services.live_trading.capabilities import canonical_exchange_id, supported_crypto_exchange_ids
@@ -86,6 +87,9 @@ def safe_exchange_config_for_log(cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     out = redact_partner_attribution(strip_partner_config(cfg))
+    for key in ("private_key", "privateKey", "trade_password", "tradePassword"):
+        if key in out:
+            out[key] = "[redacted]"
     for k in ["api_key", "secret_key", "passphrase", "apiKey", "secret", "password"]:
         if k in out and out.get(k):
             out[k] = mask_secret(str(out.get(k)))
@@ -94,7 +98,7 @@ def safe_exchange_config_for_log(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 def load_strategy_configs(strategy_id: int) -> Dict[str, Any]:
     """Load strategy config fields needed for live execution."""
-    with get_db_connection() as db:
+    with order_step_connection(get_db_connection, single_statement=True) as db:
         cur = db.cursor()
         cur.execute(
             """
@@ -210,12 +214,15 @@ def resolve_exchange_config(exchange_config: Dict[str, Any], user_id: int = 1) -
     credential_owned_keys = {
         "exchange_id", "exchangeId", "exchange",
         "api_key", "apiKey", "secret_key", "secret", "passphrase", "password",
-        "environment", "network", "env",
+        "environment", "network", "env", "gateway_environment",
         "market_scope", "marketScope",
         "enable_demo_trading", "enableDemoTrading", "simulated_trading", "simulatedTrading",
         "use_testnet", "is_testnet", "isTestnet", "sandbox", "paper_trading", "paperTrading",
         "base_url", "baseUrl", "futures_base_url", "futuresBaseUrl",
     }
+
+    if merged.get("exchange_id") == "forthright":
+        credential_owned_keys.update({"trade_password", "tradePassword", "trade_authorization"})
 
     # Overlay strategy-level settings, excluding credential-owned and revenue fields.
     for k, v in strip_partner_config(exchange_config).items():

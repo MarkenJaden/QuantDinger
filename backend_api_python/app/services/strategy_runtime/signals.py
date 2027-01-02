@@ -157,7 +157,7 @@ class StrategySignal:
             raise ValueError("amount cannot be negative")
         if self.quote_amount < 0:
             raise ValueError("quote_amount cannot be negative")
-        if self.market_type == "spot" and "short" in self.action:
+        if self.market_type == "spot" and self.metadata.get("market_category") != "Futures" and "short" in self.action:
             raise ValueError("spot market does not support short signals")
 
     def to_signal_dict(self) -> Dict[str, Any]:
@@ -204,7 +204,8 @@ class StrategySignal:
             "order_type": self.order_type,
             "quantity": abs(self.amount),
             "notional": abs(notional),
-            "limit_price": self.price_hint if self.order_type == "limit" else 0.0,
+            "limit_price": (_to_float(self.metadata.get("limit_price")) or self.price_hint)
+                           if self.order_type == "limit" else 0.0,
             "execution_algo": self.execution_algo,
             "payload": self.to_signal_dict(),
         }

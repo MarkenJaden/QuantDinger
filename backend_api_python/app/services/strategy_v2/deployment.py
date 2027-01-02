@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
-from app.services.script_source import get_script_source_service
+from app.utils.flags import parse_flag
+from app.services.script_source import AI_INVESTMENT_TEMPLATE, get_script_source_service
+from app.services.strategy_v2.entry_review import filter_enabled
 from app.services.live_trading.capabilities import (
     supported_crypto_exchange_ids,
     supports_equity_product,
@@ -24,19 +28,52 @@ from app.utils.trading_venue_visibility import is_trading_venue_enabled
 from .contract import PLATFORM_MAX_LEVERAGE, StrategyV2ContractError, inspect_strategy_v2
 
 
+class StrategyDeploymentError(StrategyV2ContractError):
+    """Carry only bounded instrument identifiers from the deployment, never provider details."""
+
+    def __init__(self, code: str, *, exchange_id="", symbol="", market_type="", universe=""):
+        super().__init__(code)
+        self.context = {}
+        if isinstance(exchange_id, str) and re.fullmatch(r"[a-z0-9_-]{1,32}", exchange_id):
+            self.context["exchange_id"] = exchange_id
+        if market_type in ("spot", "swap"):
+            self.context["market_type"] = market_type
+        if isinstance(symbol, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_-]{0,63}", symbol):
+            self.context["symbol"] = symbol
+        if isinstance(universe, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,95}", universe):
+            self.context["universe"] = universe
+
+    @classmethod
+    def forthright(cls, exc, *, symbol=""):
+        key = str(exc)
+        if key == "Forthright API error 429":
+            key = "brokerAccounts.forthright.serviceUnavailable"
+        elif not key.startswith("brokerAccounts."):
+            key = "brokerAccounts.snapshotConnectionFailed"
+        return cls(key, exchange_id="forthright", symbol=symbol)
+
+
 class StrategyV2DeploymentService:
-    def save(self, *, user_id: int, payload: dict[str, Any], strategy_id: int | None = None) -> int:
+    def save(self, *, user_id: int, payload: dict[str, Any], strategy_id: int | None = None,
+             managed: bool = False) -> int:
         requested_execution_mode = str(payload.get("executionMode") or "signal").strip().lower()
         if requested_execution_mode == "live" and not is_live_trading_enabled():
             raise StrategyV2ContractError("strategyV2.liveTradingDisabled")
         source_id = int(payload.get("sourceId") or 0)
         source_service = get_script_source_service()
-        source = source_service.get_source(source_id, user_id=user_id) if source_id else None
+        if not source_id:
+            raise StrategyV2ContractError("strategyV2.sourceNotFound")
+        if managed:
+            source = source_service.get_source(source_id, user_id=user_id, managed=True)
+        else:
+            source = source_service.get_source(source_id, user_id=user_id)
         if not source:
             raise StrategyV2ContractError("strategyV2.sourceNotFound")
         source_version = source_service.get_latest_version(source_id, user_id=user_id)
         if not source_version:
             raise StrategyV2ContractError("strategyV2.sourceVersionRequired")
+        if (source_version.get("template_key") == AI_INVESTMENT_TEMPLATE) != managed:
+            raise StrategyV2ContractError("strategyV2.sourceNotFound")
         source_version_id = int(source_version.get("id") or 0)
         source = {
             **source,
@@ -47,13 +84,6 @@ class StrategyV2DeploymentService:
         program = inspect_strategy_v2(str(source.get("code") or ""))
         manifest = program.manifest
         source_metadata = self._object(source.get("metadata"))
-        adaptation = self._object(source_metadata.get("marketplace_adaptation"))
-        if adaptation.get("requires_backtest") and not self._has_current_version_backtest(
-            user_id=int(user_id),
-            source_id=source_id,
-            code_hash=str(manifest.code_hash or ""),
-        ):
-            raise StrategyV2ContractError("strategyV2.backtestRequiredForAdaptedStrategy")
         name = str(payload.get("name") or source.get("name") or "").strip()
         if not name:
             raise StrategyV2ContractError("strategyV2.nameRequired")
@@ -85,15 +115,17 @@ class StrategyV2DeploymentService:
             user_id=user_id,
             manifest=manifest,
             execution_mode=execution_mode,
+            exchange_id=exchange_id,
         )
         instrument_products = self._validate_manifest_products(
             manifest.metadata(), exchange_id, execution_mode,
             instruments=live_instruments,
         )
-        if execution_mode == "live" and any(
-            item.get("exchange_id") == "gate" and item.get("api_family") == "stock"
-            for item in instrument_products
-        ):
+        gate_stock = next((
+            item for item in instrument_products
+            if item.get("exchange_id") == "gate" and item.get("api_family") == "stock"
+        ), None)
+        if execution_mode == "live" and gate_stock:
             from app.services.exchange_execution import resolve_exchange_config
             from app.services.market.product_catalog import validate_product_account_environment
 
@@ -104,7 +136,9 @@ class StrategyV2DeploymentService:
             try:
                 validate_product_account_environment(instrument_products, account_config)
             except ValueError as exc:
-                raise StrategyV2ContractError(str(exc)) from exc
+                raise StrategyDeploymentError(
+                    str(exc), exchange_id=exchange_id, symbol=gate_stock["symbol"], market_type=gate_stock["market_type"],
+                ) from exc
         quote_currency = self._validate_live_quote_currency(
             markets=manifest.markets,
             instruments=live_instruments or (
@@ -114,15 +148,46 @@ class StrategyV2DeploymentService:
             execution_mode=execution_mode,
         )
 
-        leverage_enabled = bool(payload.get("leverageEnabled"))
-        leverage = float(payload.get("leverage") or 1)
+        unavailable_lot_symbols = []
+        if execution_mode == "live" and exchange_id == "forthright":
+            from app.services.exchange_execution import resolve_exchange_config
+            from app.services.live_trading.factory import create_client
+
+            account_config = resolve_exchange_config(
+                {"credential_id": credential_id, "exchange_id": exchange_id}, user_id=user_id,
+            )
+            client = None
+            try:
+                client = create_client(account_config)
+                instruments = live_instruments if live_instruments is not None else (
+                    manifest.metadata().get("universe") or {}
+                ).get("instruments", [])
+                unavailable_lot_symbols = self._validate_broker_instruments(client, instruments)
+                if manifest.markets == ("Futures",):
+                    quote_currency = account_config.get("currency", "USD")
+            except StrategyDeploymentError:
+                raise
+            except (ValueError, RuntimeError, ConnectionError) as exc:
+                if not str(exc).startswith("brokerAccounts."):
+                    stage = "instruments" if client is not None else "membership"
+                    logging.getLogger(__name__).warning(
+                        "Forthright deployment preflight failed: stage=%s error=%s",
+                        stage, type(exc).__name__,
+                    )
+                raise StrategyDeploymentError.forthright(exc) from exc
+            finally:
+                if client is not None:
+                    client.disconnect()
+
+        leverage_enabled = parse_flag(payload.get("leverageEnabled"))
+        leverage = float(payload.get("leverage") or 1) if leverage_enabled else 1.0
         if leverage_enabled and not self._supports_contract_leverage(manifest.metadata()):
             raise StrategyV2ContractError("strategyV2.leverageCryptoSwapOnly")
         if leverage_enabled and not manifest.leverage_allowed:
             raise StrategyV2ContractError("strategyV2.leverageNotAllowed")
         if leverage_enabled and leverage > min(PLATFORM_MAX_LEVERAGE, manifest.max_leverage):
             raise StrategyV2ContractError("strategyV2.leverageExceedsStrategyLimit")
-        leverage = max(1.0, leverage if leverage_enabled else 1.0)
+        leverage = max(1.0, leverage)
         declared_payload_direction = payload.get("directionMode") or payload.get("direction_mode") or ""
         requested_direction = declared_payload_direction or (
             payload.get("positionSide") or payload.get("position_side") or ""
@@ -139,7 +204,7 @@ class StrategyV2DeploymentService:
             raise StrategyV2ContractError("strategyV2.directionModeMismatch")
         direction_mode = manifest.direction_mode or requested_direction_mode
         manifest_market_type = self._manifest_market_type(manifest.metadata())
-        if execution_mode == "live" and manifest_market_type == "swap" and not direction_mode:
+        if execution_mode == "live" and (manifest_market_type == "swap" or "Futures" in manifest.markets) and not direction_mode:
             raise StrategyV2ContractError("strategyV2.directionModeRequired")
         position_side = direction_mode_position_side(direction_mode)
         notification_config = {
@@ -202,10 +267,14 @@ class StrategyV2DeploymentService:
                             legacy_executor_config.get("min_spread_between_orders") or 0.0
                         ),
                         "orderFrequency": int(legacy_executor_config.get("order_frequency") or 0),
-                        "dynamicAnchor": bool(legacy_executor_config.get("dynamic_anchor")),
+                        "dynamicAnchor": parse_flag(legacy_executor_config.get("dynamic_anchor")),
                     },
                 })
             source_runtime = {**legacy_runtime, **source_runtime}
+        if source_runtime.get("executor_type") == "layered_martingale":
+            plan = self._object(source_runtime.get("executor_config"))
+            if "first_order_amount" in plan and initial_capital < float(plan.get("planned_capital") or 0):
+                raise StrategyV2ContractError("strategyV2.invalidInitialCapital")
         generated_runtime = payload.get("strategyRuntimeConfig") or payload.get("strategy_runtime_config") or {}
         if not isinstance(generated_runtime, dict):
             raise StrategyV2ContractError("strategyV2.runtimeConfigInvalid")
@@ -317,7 +386,7 @@ class StrategyV2DeploymentService:
             "position_side": position_side,
             "instrument_products": instrument_products,
             "quote_currency": quote_currency,
-            "ai_decision_filter": bool(payload.get("aiDecisionFilter")),
+            "ai_decision_filter": filter_enabled(payload.get("aiDecisionFilter")),
         })
         market_category = manifest.markets[0] if len(manifest.markets) == 1 else "Mixed"
         exchange_config = {"credential_id": credential_id, "exchange_id": exchange_id} if credential_id else {}
@@ -339,6 +408,17 @@ class StrategyV2DeploymentService:
                 source_version_id,
             )
             if strategy_id:
+                from app.services.strategy_runtime.bindings import account_in_use
+
+                cur.execute("SELECT exchange_config, execution_mode FROM qd_strategies_trading "
+                            "WHERE id = %s AND user_id = %s FOR UPDATE", (int(strategy_id), int(user_id)))
+                previous = cur.fetchone() or {}
+                config = previous.get("exchange_config") or {}
+                old_id = int(config.get("credential_id") or config.get("credentials_id") or 0)
+                if (previous.get("execution_mode") == "live" and
+                        (execution_mode != "live" or old_id != credential_id) and
+                        account_in_use(cur, user_id, old_id, strategy_id=int(strategy_id))):
+                    raise StrategyV2ContractError("runTools.accountInUse")
                 cur.execute(
                     """
                     UPDATE qd_strategies_trading
@@ -367,7 +447,33 @@ class StrategyV2DeploymentService:
                 deployment_id = int(cur.lastrowid or 0)
             db.commit()
             cur.close()
+        if unavailable_lot_symbols:
+            from app.utils.strategy_runtime_logs import append_strategy_log
+
+            append_strategy_log(
+                deployment_id, "warning",
+                "brokerAccounts.forthright.lotUnavailable:"
+                f"symbols={','.join(unavailable_lot_symbols)}",
+            )
         return deployment_id
+
+    @staticmethod
+    def _validate_broker_instruments(client, instruments):
+        unavailable = []
+        for instrument in instruments:
+            try:
+                client.validate_instrument(instrument["symbol"], instrument["market"])
+            except (ValueError, RuntimeError, ConnectionError) as exc:
+                if (isinstance(exc, ValueError) and len(instruments) > 1 and instrument["market"] == "HKStock"
+                        and str(exc) == "brokerAccounts.forthright.lotUnavailable"):
+                    unavailable.append(instrument["symbol"])
+                    continue
+                raise StrategyDeploymentError.forthright(exc, symbol=instrument["symbol"]) from exc
+        if unavailable and len(unavailable) == len(instruments):
+            raise StrategyDeploymentError(
+                "brokerAccounts.forthright.lotUnavailable", exchange_id="forthright", symbol=unavailable[0],
+            )
+        return unavailable
 
     @staticmethod
     def _object(value: Any) -> dict[str, Any]:
@@ -421,41 +527,23 @@ class StrategyV2DeploymentService:
         return str(row.get("exchange_id") or "").strip().lower()
 
     @staticmethod
-    def _has_current_version_backtest(*, user_id: int, source_id: int, code_hash: str) -> bool:
-        if not source_id or not code_hash:
-            return False
-        with get_db_connection() as db:
-            cur = db.cursor()
-            cur.execute(
-                """
-                SELECT id FROM qd_backtest_runs
-                WHERE user_id = ? AND source_id = ? AND code_hash = ? AND status = 'success'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (int(user_id), int(source_id), str(code_hash)),
-            )
-            found = cur.fetchone() is not None
-            cur.close()
-        return found
-
-    @staticmethod
     def _validate_execution_account(markets: tuple[str, ...], exchange_id: str, execution_mode: str) -> None:
         if execution_mode != "live":
             return
         market_set = set(markets)
         if len(market_set) != 1:
-            raise StrategyV2ContractError("strategyV2.mixedMarketLiveUnsupported")
+            raise StrategyDeploymentError("strategyV2.mixedMarketLiveUnsupported", exchange_id=exchange_id)
         market = next(iter(market_set), "")
         if market == "Crypto" and exchange_id not in supported_crypto_exchange_ids():
-            raise StrategyV2ContractError("strategyV2.cryptoCredentialRequired")
-        if market == "USStock" and exchange_id not in {"alpaca", "ibkr", "tiger", "webull"}:
-            raise StrategyV2ContractError("strategyV2.stockCredentialRequired")
-        if market == "HKStock" and exchange_id != "tiger":
-            raise StrategyV2ContractError("strategyV2.stockCredentialRequired")
+            raise StrategyDeploymentError("strategyV2.cryptoCredentialRequired", exchange_id=exchange_id)
+        if market == "USStock" and exchange_id not in {"alpaca", "ibkr", "tiger", "webull", "forthright"}:
+            raise StrategyDeploymentError("strategyV2.stockCredentialRequired", exchange_id=exchange_id)
+        if market == "HKStock" and exchange_id not in {"tiger", "forthright"}:
+            raise StrategyDeploymentError("strategyV2.stockCredentialRequired", exchange_id=exchange_id)
         if market not in {"Crypto", "USStock", "HKStock"}:
-            raise StrategyV2ContractError("strategyV2.liveMarketUnsupported")
+            raise StrategyDeploymentError("strategyV2.liveMarketUnsupported", exchange_id=exchange_id)
         if not is_trading_venue_enabled(exchange_id):
-            raise StrategyV2ContractError("strategyV2.tradingVenueDisabled")
+            raise StrategyDeploymentError("strategyV2.tradingVenueDisabled", exchange_id=exchange_id)
 
     @staticmethod
     def _validate_manifest_products(
@@ -483,7 +571,9 @@ class StrategyV2DeploymentService:
                     product_type=str(item.get("product_type") or ""),
                 )
             except AssetResolutionError as exc:
-                raise StrategyV2ContractError(str(exc)) from exc
+                raise StrategyDeploymentError(
+                    str(exc), exchange_id=exchange_id, symbol=symbol, market_type=market_type,
+                ) from exc
             product_type = str(product.get("product_type") or PRODUCT_CRYPTO).strip().lower()
             if product_type != PRODUCT_CRYPTO:
                 if not supports_equity_product(
@@ -492,7 +582,10 @@ class StrategyV2DeploymentService:
                     market_type,
                     str(product.get("api_family") or market_type),
                 ):
-                    raise StrategyV2ContractError("strategyV2.equityProductUnsupported")
+                    raise StrategyDeploymentError(
+                        "strategyV2.equityProductUnsupported", exchange_id=exchange_id,
+                        symbol=symbol, market_type=market_type,
+                    )
             products.append({
                 "market": "Crypto",
                 "asset_id": int(product.get("asset_id") or 0),
@@ -519,19 +612,28 @@ class StrategyV2DeploymentService:
 
     @staticmethod
     def _resolve_live_instruments(
-        *, user_id: int, manifest: Any, execution_mode: str,
+        *, user_id: int, manifest: Any, execution_mode: str, exchange_id: str = "",
     ) -> list[dict[str, Any]] | None:
         if execution_mode != "live" or getattr(manifest.universe, "kind", "static") == "static":
             return None
         from app.services.strategy_v2.service import StrategyV2BacktestService
 
         now = datetime.now(timezone.utc)
-        candidates, _ = StrategyV2BacktestService().resolve_candidates(
-            user_id=int(user_id),
-            manifest=manifest,
-            start_date=now,
-            end_date=now,
-        )
+        try:
+            candidates, _ = StrategyV2BacktestService().resolve_candidates(
+                user_id=int(user_id),
+                manifest=manifest,
+                start_date=now,
+                end_date=now,
+            )
+        except StrategyV2ContractError as exc:
+            code = exc.code.partition(":")[0]
+            if code not in {"strategyV2.universeNotFound", "strategyV2.universeTooLarge",
+                            "strategyV2.universeHistoryUnavailable"}:
+                raise
+            raise StrategyDeploymentError(
+                code, exchange_id=exchange_id, universe=str(manifest.universe.reference or ""),
+            ) from exc
         return candidates
 
     @staticmethod

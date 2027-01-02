@@ -205,6 +205,7 @@ class DataQualitySummary(_ContractModel):
 
 class DecisionProfile(_ContractModel):
     decision: Decision
+    model_decision: Decision | None = None
     raw_decision: Decision | None = None
     market_bias: MarketBias = "NEUTRAL"
     market_bias_score: float = Field(default=0, ge=-100, le=100)
@@ -218,6 +219,40 @@ class DecisionProfile(_ContractModel):
     horizon: str | None = None
     score: float | None = Field(default=None, ge=-100, le=100)
     evidence_ids: list[str] = Field(default_factory=list)
+
+
+class _ViewSection(_ContractModel):
+    evidence_refs: list[str] = Field(min_length=1, max_length=6)
+
+
+class _Outlook(_ViewSection):
+    direction: Literal["bullish", "neutral", "bearish", "uncertain"]
+    rationale: str = Field(min_length=1, max_length=800)
+
+
+class _LongTermOutlook(_Outlook):
+    valuation: Literal["undervalued", "fair", "overvalued", "unknown", "not_applicable"] = "unknown"
+
+
+class _Opportunity(_ViewSection):
+    status: Literal["ready", "wait_pullback", "wait_breakout", "wait_rebound",
+                    "wait_breakdown", "wait_confirmation", "high_risk"]
+    rationale: str = Field(min_length=1, max_length=800)
+
+
+class _ConditionalCase(_ViewSection):
+    trigger: str = Field(min_length=1, max_length=500)
+    invalidation: str = Field(min_length=1, max_length=500)
+
+
+class ResearchView(_ContractModel):
+    """Evidence-backed opinions and conditional observations, independent of order parameters."""
+
+    short_term: _Outlook | None = None
+    long_term: _LongTermOutlook | None = None
+    opportunity: _Opportunity | None = None
+    bull_case: _ConditionalCase | None = None
+    bear_case: _ConditionalCase | None = None
 
 
 class EvidenceClaim(_ContractModel):
@@ -348,6 +383,34 @@ class PriceChart(_ContractModel):
     resistance: float | None = Field(default=None, gt=0)
 
 
+class NoteSource(_ContractModel):
+    id: str
+    title: str
+    url: str = Field(default="", pattern=r"^(https://[^\s]+)?$")
+    source: str
+    date: str
+
+
+class NoteSection(_ContractModel):
+    title: str
+    paragraphs: list[str]
+    evidence_refs: list[str]
+
+
+class ResearchNote(_ContractModel):
+    headline: str
+    standfirst: str
+    sections: list[NoteSection]
+    sources: list[NoteSource]
+
+    @model_validator(mode="after")
+    def validate_sources(self) -> "ResearchNote":
+        ids = {row.id for row in self.sources}
+        if any(set(section.evidence_refs) - ids for section in self.sections):
+            raise ValueError("Unknown research note source")
+        return self
+
+
 class ProfessionalReportV1(_ContractModel):
     """Top-level V1 report artifact with fully traceable evidence references."""
 
@@ -361,6 +424,8 @@ class ProfessionalReportV1(_ContractModel):
     evidence_snapshot: EvidenceSnapshotV1
     data_quality: DataQualitySummary
     decision_profile: DecisionProfile = Field(validation_alias=AliasChoices("decision_profile", "decision"))
+    research_view: ResearchView | None = None
+    research_note: ResearchNote | None = None
     executive_summary: str = ""
     dimensions: list[_AnalysisDimension] = Field(default_factory=list)
     claims: list[EvidenceClaim] = Field(default_factory=list)
@@ -383,6 +448,10 @@ class ProfessionalReportV1(_ContractModel):
 
         available = {item.evidence_id for item in self.evidence_snapshot.observations}
         references: set[str] = set(self.decision_profile.evidence_ids)
+        if self.research_view:
+            for _, section in self.research_view:
+                if section is not None:
+                    references.update(section.evidence_refs)
         for dimension in self.dimensions:
             references.update(dimension.evidence_refs)
         for claim in self.claims:
@@ -415,6 +484,7 @@ __all__ = [
     "InstrumentIdentity",
     "MarketBias",
     "ProfessionalReportV1",
+    "ResearchView",
     "RiskPlan",
     "ScenarioCase",
 ]

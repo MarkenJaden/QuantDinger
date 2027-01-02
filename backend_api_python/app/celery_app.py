@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from celery import Celery, Task
+from celery.schedules import crontab
 from app.config.redis_urls import celery_broker_url, celery_result_backend_url
 
 
@@ -47,6 +48,10 @@ celery_app.conf.update(
         "visibility_timeout": max(3600, int(os.getenv("CELERY_VISIBILITY_TIMEOUT", "7200"))),
     },
     imports=(
+        "app.tasks.run_sharing",
+        "app.tasks.ai_investment",
+        "app.tasks.copilot_agent",
+        "app.tasks.ai_token_billing",
         "app.tasks.agent_jobs",
         "app.tasks.fast_analysis",
         "app.tasks.indicator_translation",
@@ -55,6 +60,12 @@ celery_app.conf.update(
         "app.tasks.reported_pnl",
     ),
     task_routes={
+        "quantdinger.tasks.publish_runs": {"queue": "maintenance"},
+        "quantdinger.tasks.scan_investments": {"queue": "maintenance"},
+        "quantdinger.tasks.allocate_investment": {"queue": "ai"},
+        "quantdinger.tasks.copilot_advance": {"queue": "ai"},
+        "quantdinger.tasks.copilot_recover": {"queue": "maintenance"},
+        "quantdinger.tasks.ai_token_reconcile": {"queue": "maintenance"},
         "quantdinger.tasks.fast_analysis": {"queue": "ai"},
         "quantdinger.tasks.indicator_translation": {"queue": "ai"},
         "quantdinger.tasks.agent_job": {"queue": "backtest"},
@@ -62,16 +73,19 @@ celery_app.conf.update(
         "quantdinger.tasks.reflection": {"queue": "maintenance"},
         "quantdinger.tasks.ai_calibration": {"queue": "maintenance"},
         "quantdinger.tasks.market_catalog_sync": {"queue": "maintenance"},
+        "quantdinger.tasks.refresh_market_holidays": {"queue": "maintenance"},
         "quantdinger.tasks.fundamental_sync_tick": {"queue": "maintenance"},
         "quantdinger.tasks.worker_heartbeat": {"queue": "maintenance"},
+        "quantdinger.tasks.storage_maintenance": {"queue": "maintenance"},
         "quantdinger.tasks.cleanup_runtime_metadata": {"queue": "maintenance"},
         "quantdinger.tasks.reconcile_reported_pnl": {"queue": "maintenance"},
     },
     beat_schedule={
-        "fundamental-sync": {
-            "task": "quantdinger.tasks.fundamental_sync_tick",
-            "schedule": 60.0,
-        },
+        "publish-runs": {"task": "quantdinger.tasks.publish_runs", "schedule": 30.0},
+        "scan-investments": {"task": "quantdinger.tasks.scan_investments", "schedule": 15.0},
+        "copilot-recovery": {"task": "quantdinger.tasks.copilot_recover", "schedule": 30.0},
+        "ai-token-reconcile": {"task": "quantdinger.tasks.ai_token_reconcile", "schedule": 60.0},
+        "fundamental-sync": {"task": "quantdinger.tasks.fundamental_sync_tick", "schedule": 60.0},
         "expire-billed-agent-jobs": {
             "task": "quantdinger.tasks.expire_agent_jobs",
             "schedule": 60.0,
@@ -88,9 +102,17 @@ celery_app.conf.update(
             "task": "quantdinger.tasks.market_catalog_sync",
             "schedule": max(900, int(os.getenv("MARKET_CATALOG_SYNC_INTERVAL_SEC", "86400"))),
         },
+        "market-holidays": {
+            "task": "quantdinger.tasks.refresh_market_holidays",
+            "schedule": crontab(minute=17, hour="*/6"),
+        },
         "celery-worker-heartbeat": {
             "task": "quantdinger.tasks.worker_heartbeat",
             "schedule": 10.0,
+        },
+        "storage-maintenance": {
+            "task": "quantdinger.tasks.storage_maintenance",
+            "schedule": 3600.0,
         },
         "runtime-metadata-cleanup": {
             "task": "quantdinger.tasks.cleanup_runtime_metadata",

@@ -9,12 +9,14 @@ import json
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 from threading import BoundedSemaphore
 from time import monotonic
 from typing import Callable
 
 from app.data_providers.company_research import DOMAINS, company_documents, lookup_company
 from app.data_providers.us_research import _utc_now
+from app.research.equity_context import COMPANY_SIGNALS
 from app.services.research_web import read_public_document
 
 
@@ -23,7 +25,7 @@ _SLOTS = BoundedSemaphore(8)
 TOOLS = {
     "company.documents": {"description": "Discover primary annual reports and proxies for a US issuer. Read returned URLs for leadership, competition, financial metrics or ownership, especially when web search fails.",
                           "arguments": {"domain": sorted(DOMAINS)}},
-    "company.lookup": {"description": "Read one structured company capability. US equities only. Fundamentals currently returns annual revenue only; other financial metrics require web sources.",
+    "company.lookup": {"description": "Read structured company evidence for US equities or the selected Hong Kong listing. Check returned fields, periods and currencies. Annual revenue points, standalone quarterly statements and valuation ratios have different coverage.",
                        "arguments": {"domain": sorted(DOMAINS), "years": "1..10"}},
     "web.search": {"description": "Search public sources for the resolved entity and unmet question.",
                    "arguments": {"domain": sorted(DOMAINS), "query": "focused search query"}},
@@ -31,12 +33,16 @@ TOOLS = {
                  "arguments": {"domain": sorted(DOMAINS), "url": "previously returned evidence URL", "query": "English keywords to locate within long filings"}},
 }
 DEFAULT_FIELDS = {
+    **{name: [name] for name in COMPANY_SIGNALS},
     "filings": ["filings"], "ownership": ["top_institutional_holders"],
     "insider_activity": ["transactions"], "options": ["nearest_atm_implied_volatility_pct"],
     "short_interest": ["short_percent_of_float_pct"], "fundamentals": ["points"],
     "analyst_expectations": [], "company_profile": [], "competitors": [], "web_research": [],
 }
 DOMAIN_QUERIES = {
+    "supply_chain": "major suppliers customer concentration supply agreement",
+    "capital_events": "executive changes insider dealings share repurchase issuance",
+    "hiring": "official careers current job openings",
     "company_profile": "company leadership official investor relations",
     "filings": "latest SEC filings 10-K 10-Q 8-K investor relations",
     "fundamentals": "annual report financial statements revenue",
@@ -51,12 +57,13 @@ DOMAIN_QUERIES = {
 PLANNER_PROMPT = """You assess evidence and choose the next read-only research tools.
 Return JSON: {"calls":[{"tool":"web.search|web.read|company.lookup|company.documents","arguments":{...}}],
 "assessment":[{"domain":"...","status":"supported|partial|missing","evidence_ids":["E1"],"reason":"..."}]}.
+Each tool call and assessment must select one domain as a string.
 Answer neither the user nor the facts from memory. For each requirement inspect actual returned fields,
 dates, units, scope and source relevance. A company profile without the requested officer does not answer CEO.
 Share counts without float do not answer short percentage. Filing counts do not prove insider buy/sell.
 Four annual values do not fulfill five years; never mix quarterly and annual values or currencies.
 Search snippets are leads: read authoritative pages for ambiguous claims, financial series or unclear dates.
-For leadership, competition or financial metrics use company.documents and read annual/proxy filings.
+Use company.documents for primary US annual/proxy filings when available. Use relevant issuer disclosures for Hong Kong.
 Document indexes alone are not answers. web.read accepts English query terms for relevant excerpts in long reports.
 If a source fails, choose another query/source. Do not repeat attempted calls. Stop when evidence suffices.
 Use at most two calls per round. Bind queries to the provided entity; do not change tickers.
@@ -76,7 +83,7 @@ def _submit(fn):
         finally:
             _SLOTS.release()
     try:
-        return _POOL.submit(invoke)
+        return _POOL.submit(copy_context().run, invoke)
     except Exception:
         _SLOTS.release()
         raise
@@ -90,7 +97,8 @@ def _model_decision(payload: dict) -> dict:
         temperature=0, use_fallback=False, try_alternative_providers=False,
         use_json_mode=True, timeout_seconds=15,
     )
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw).strip())
+    from app.utils.model_text import strip_code_fence
+    text = strip_code_fence(raw)
     return json.loads(text)
 
 
@@ -107,16 +115,27 @@ def requirements(domains: list, specification: dict | None) -> list[dict]:
     if not isinstance(given, list):
         given = []
     result = []
-    for domain in list(dict.fromkeys(d for d in domains if d in DOMAINS)):
+    for domain in dict.fromkeys(d for d in domains if isinstance(d, str) and d in DOMAINS):
         raw = next((item for item in given if isinstance(item, dict) and item.get("domain") == domain), {})
         fields = raw.get("fields") if isinstance(raw.get("fields"), list) else DEFAULT_FIELDS.get(domain, [])
-        result.append({"domain": domain, "fields": [str(f)[:64] for f in fields[:8]],
+        result.append({"domain": domain, "fields": [str(f)[:96] for f in fields[:8]],
                        "question": str(raw.get("question") or specification.get("question") or "")[:600]})
     return result
 
 
 def _present(value) -> bool:
     return value is not None and value != "" and value != [] and value != {}
+
+
+def _field_value(data: dict, field: str):
+    if field in data:
+        return data[field]
+    value = data
+    for key in field.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
 
 
 def _coverage(req: dict, evidence: list, years: int) -> dict:
@@ -126,10 +145,11 @@ def _coverage(req: dict, evidence: list, years: int) -> dict:
         if e["kind"] != "structured":
             continue
         data = e["data"]
-        missing = [field for field in missing if not _present(data.get(field))]
+        missing = [field for field in missing if not _present(_field_value(data, field))]
     complete = bool(relevant) and not missing and any(e["kind"] == "structured" for e in relevant)
-    if req["domain"] == "fundamentals":
-        complete = complete and any(len(e["data"].get("points") or []) >= years for e in relevant)
+    if req["domain"] == "fundamentals" and ("points" in req["fields"] or not req["fields"]):
+        complete = complete and any(e["kind"] == "structured" and len(e["data"].get("points") or []) >= years
+                                    for e in relevant)
     if req["domain"] in {"company_profile", "competitors", "web_research"} and not req["fields"]:
         complete = False
     return {"domain": req["domain"], "status": "supported" if complete else "partial" if relevant else "missing",
@@ -147,17 +167,34 @@ def _urls(value) -> set[str]:
     return set()
 
 
+def _snapshot_domains(market, reqs, years):
+    """Route by supported capability, never by whether a snapshot request succeeded."""
+    if market == "HKStock":
+        return {req["domain"] for req in reqs}
+    domains = {"filings", *COMPANY_SIGNALS}
+    for req in reqs:
+        fields = set(req["fields"])
+        if req["domain"] == "company_profile" and fields and fields <= {"name", "cik", "source", "source_url"}:
+            domains.add("company_profile")
+        long_revenue = years > 5 and (not fields or "points" in fields)
+        if req["domain"] == "fundamentals" and not long_revenue:
+            domains.add("fundamentals")
+    return domains
+
+
 def execute_research(
     entity: dict, message: str, domains: list, specification: dict | None = None, *,
+    equity: dict | None = None,
     planner: Callable | None = None, lookup: Callable = lookup_company,
     search: Callable = _search, reader: Callable = read_public_document, documents: Callable = company_documents,
     budget_seconds: float = 55, max_calls: int = 10, max_rounds: int = 3,
+    model_directed: bool = False, source_urls: tuple[str, ...] = (),
 ) -> dict:
     started = monotonic()
     deadline = started + max(1, min(budget_seconds, 90))
     specification = specification if isinstance(specification, dict) else {}
     answer_mode = specification.get("answer_mode", "research")
-    if answer_mode not in {"knowledge", "hybrid", "research"}:
+    if not isinstance(answer_mode, str) or answer_mode not in {"knowledge", "hybrid", "research"}:
         answer_mode = "research"
     if answer_mode == "knowledge":
         return {"version": 1, "entity": entity, "question": message,
@@ -177,20 +214,31 @@ def execute_research(
     evidence, trace, attempted = [], [], set()
     allowed_domains = {req["domain"] for req in reqs}
     symbol, market = str(entity.get("symbol") or ""), entity.get("market")
+    snapshot_domains = _snapshot_domains(market, reqs, years) if equity is not None else set()
+    if model_directed and market == "USStock":
+        # Keep existing on-demand US document and financial lookups available to the writer.
+        snapshot_domains.intersection_update(COMPANY_SIGNALS)
+    if market == "USStock" and ((equity or {}).get("data") or {}).get("options"):
+        snapshot_domains.add("options")
     subject = " ".join(str(entity.get(key) or "") for key in ("name", "symbol")).strip()
     question = str(specification.get("question") or message)[:1200]
     assessment = []
     planner = planner or _model_decision
 
     def normalize(call):
-        if not isinstance(call, dict) or call.get("tool") not in TOOLS:
+        if not isinstance(call, dict):
             return None
-        tool, args = call["tool"], call.get("arguments")
-        if not isinstance(args, dict) or args.get("domain") not in allowed_domains:
+        tool, args = call.get("tool"), call.get("arguments")
+        if not isinstance(tool, str) or tool not in TOOLS or not isinstance(args, dict):
             return None
-        domain = args["domain"]
+        domain = args.get("domain")
+        if model_directed and tool in {"web.search", "web.read"} and not domain:
+            domain = "web_research"
+        if not isinstance(domain, str) or domain not in allowed_domains:
+            return None
         if tool in {"company.lookup", "company.documents"}:
-            if market != "USStock" or not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", symbol):
+            hk_snapshot = market == "HKStock" and domain in snapshot_domains and tool == "company.lookup"
+            if not hk_snapshot and (market != "USStock" or not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", symbol)):
                 return None
             args = {"domain": domain, "years": years}
         elif tool == "web.search":
@@ -202,7 +250,7 @@ def execute_research(
             args = {"domain": domain, "query": query}
         else:
             url = str(args.get("url") or "")
-            if url not in _urls(evidence) or len(url) > 2000:
+            if len(url) > 2000 or (url not in source_urls and url not in _urls(evidence)):
                 return None
             args = {"domain": domain, "url": url}
             if call["arguments"].get("query"):
@@ -223,6 +271,14 @@ def execute_research(
             remaining = max(1, min(8, deadline - monotonic()))
             def invoke(tool=tool, args=args, remaining=remaining):
                 if tool == "company.lookup":
+                    if args["domain"] in snapshot_domains:
+                        from app.research.equity_client import lookup as lookup_snapshot
+                        archived = equity.get("status") == "stale" and args["domain"] in COMPANY_SIGNALS
+                        available = archived or equity.get("status") in ("ready", "partial")
+                        data = lookup_snapshot((equity.get("data") or {}) if available else {}, args["domain"], years)
+                        if data and archived:
+                            data["snapshot_status"] = "stale"
+                        return {"data": data}
                     return lookup(symbol, args["domain"], years=years, timeout=remaining)
                 if tool == "company.documents":
                     return documents(symbol, timeout=remaining)
@@ -265,8 +321,9 @@ def execute_research(
             trace.append(record)
 
     initial = [{"tool": "company.lookup", "arguments": {"domain": r["domain"]}} for r in reqs
-               if market == "USStock" and r["domain"] not in {"competitors", "web_research"}]
-    batch(initial)
+               if (market == "USStock" or equity is not None) and r["domain"] not in {"competitors", "web_research"}]
+    if not model_directed:
+        batch(initial)
     stop_reason = "round_limit"
     for round_index in range(max_rounds):
         coverage = [_coverage(r, evidence, years) for r in reqs]
@@ -277,6 +334,19 @@ def execute_research(
                    "years": years, "tools": TOOLS, "evidence": evidence,
                    "attempted": trace, "remaining_calls": max_calls - len(trace)}
         decision = {}
+        if model_directed:
+            # The caller may finish the report in this turn. Keep model calls
+            # on the metered request thread and reserve the pool for tools.
+            decision = planner(payload)
+            if not decision.get("calls"):
+                stop_reason = "evidence_sufficient"
+                break
+            previous = len(trace)
+            batch(decision["calls"][:2])
+            if len(trace) == previous:
+                stop_reason = "sources_exhausted"
+                break
+            continue
         future = _submit(lambda payload=payload: planner(payload))
         if future is not None:
             try:
@@ -288,15 +358,19 @@ def execute_research(
         valid_assessment = []
         raw_assessment = decision.get("assessment") or []
         for item in raw_assessment if isinstance(raw_assessment, list) else []:
-            if not isinstance(item, dict) or item.get("domain") not in allowed_domains:
+            if not isinstance(item, dict):
+                continue
+            domain, status = item.get("domain"), item.get("status")
+            if not isinstance(domain, str) or domain not in allowed_domains:
+                continue
+            if not isinstance(status, str) or status not in {"supported", "partial", "missing"}:
                 continue
             raw_ids = item.get("evidence_ids") or []
             ids = [eid for eid in (raw_ids if isinstance(raw_ids, list) else [])
-                   if any(e["id"] == eid and e["domain"] == item["domain"] for e in evidence)]
-            status = item.get("status") if item.get("status") in {"supported", "partial", "missing"} else "missing"
+                   if any(e["id"] == eid and e["domain"] == domain for e in evidence)]
             if status in {"supported", "partial"} and not ids:
                 continue
-            valid_assessment.append({"domain": item["domain"], "status": status if ids else "missing",
+            valid_assessment.append({"domain": domain, "status": status if ids else "missing",
                                      "evidence_ids": ids, "reason": str(item.get("reason") or "")[:400],
                                      "verification": "model_assessed_evidence"})
         assessment = valid_assessment or coverage

@@ -10,6 +10,8 @@ from typing import Any, Iterable, Mapping
 
 from app.services.fast_analysis_formatters import build_crypto_factor_summary_code
 
+from .equity_sections import apply_equity_explanations
+from .evidence_recovery import filing_details, recover_report
 from .features.equity import build_equity_features
 from .features.cross_asset import build_forex_features, build_futures_features
 from .narrative import normalize_report_text, validate_evidence_claims
@@ -83,7 +85,7 @@ def _build_price_chart(collector_payload: Mapping[str, Any]) -> dict[str, Any] |
     return {
         "timeframe": str(collector_payload.get("timeframe") or "1D"),
         "bars": bars,
-        "moving_average_periods": [5, 10, 20],
+        "moving_average_periods": [period for period in (5, 10, 20) if len(bars) >= period],
         "support": support if support and support > 0 else None,
         "resistance": resistance if resistance and resistance > 0 else None,
     }
@@ -225,6 +227,25 @@ def _apply_hk_proxy_guard(
     for key, value in detailed.items():
         detailed[key] = _guard_southbound_proxy_text(value)
     guarded["detailed_analysis"] = detailed
+    if guarded.get("research_note"):
+        note = guarded["research_note"]
+        guarded["research_note"] = {
+            **note, "headline": _guard_southbound_proxy_text(note["headline"]),
+            "standfirst": _guard_southbound_proxy_text(note["standfirst"]),
+            "sections": [{**s, "title": _guard_southbound_proxy_text(s["title"]),
+                          "paragraphs": [_guard_southbound_proxy_text(p) for p in s["paragraphs"]]}
+                         for s in note["sections"]],
+        }
+    if guarded.get("research_view"):
+        guarded["research_view"] = {
+            key: {field: _guard_southbound_proxy_text(value) if field in {"rationale", "trigger", "invalidation"}
+                  else value for field, value in part.items()}
+            for key, part in guarded["research_view"].items() if part
+        }
+    for key in ("macro_analysis", "disclosure_analysis"):
+        if isinstance(guarded.get(key), Mapping):
+            section = guarded[key]
+            guarded[key] = {**section, "text": _guard_southbound_proxy_text(section.get("text"))}
     for key in ("reasons", "risks"):
         guarded[key] = [_guard_southbound_proxy_text(item) for item in guarded.get(key) or []]
     guarded["evidence_claims"] = [
@@ -233,6 +254,34 @@ def _apply_hk_proxy_guard(
         for claim in guarded.get("evidence_claims") or []
     ]
     return guarded
+
+
+def _hibor_fact(macro: Mapping[str, Any]) -> dict[str, Any] | None:
+    rates = macro.get("HKMA") or {}
+    for tenor, field in (("1m", "one_month_pct"), ("overnight", "overnight_pct"),
+                         ("3m", "three_month_pct"), ("12m", "twelve_month_pct")):
+        value = _plain_number(rates.get(field), 3)
+        if value is not None:
+            return {"metric": "hibor_" + tenor, "value": value, "unit": "%",
+                    "period": rates.get("end_of_day") or rates.get("as_of")}
+    return None
+
+
+def _bls_facts(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    facts = []
+    for item in payload.get("macro_series") or []:
+        if not isinstance(item, Mapping):
+            continue
+        series, period = item.get("series"), item.get("period")
+        if series not in {"CUUR0000SA0", "CES0000000001"} or not period:
+            continue
+        cpi = series == "CUUR0000SA0"
+        value = _plain_number(item.get("value"), 3 if cpi else 0)
+        if value is not None:
+            facts.append({"metric": "cpi_u" if cpi else "nonfarm_payroll_level", "period": period,
+                          "value": value.rstrip("0").rstrip(".") if cpi else value,
+                          "unit": item.get("unit"), "series": series, "source": "bls"})
+    return facts
 
 
 def _macro_dimension_narrative(
@@ -245,7 +294,7 @@ def _macro_dimension_narrative(
     dxy = macro.get("DXY") or {}
     tnx = macro.get("TNX") or {}
     fear_greed = macro.get("FEAR_GREED") or {}
-    hkma = macro.get("HKMA") or {}
+    hibor = _hibor_fact(macro)
     if (value := _plain_number(vix.get("price"))) is not None:
         facts.append((f"VIX为{value}" if zh else f"VIX is {value}"))
     if (value := _plain_number(dxy.get("price"))) is not None:
@@ -254,8 +303,13 @@ def _macro_dimension_narrative(
         facts.append((f"美国10年期收益率为{value}%" if zh else f"the US 10-year yield is {value}%"))
     if (value := _plain_number(fear_greed.get("price"), 0)) is not None:
         facts.append((f"风险情绪指数为{value}" if zh else f"the risk-sentiment index is {value}"))
-    if (value := _plain_number(hkma.get("one_month_pct"), 3)) is not None:
-        facts.append((f"1个月HIBOR为{value}%" if zh else f"one-month HIBOR is {value}%"))
+    if hibor:
+        tenor = hibor["metric"].removeprefix("hibor_")
+        label = "O/N" if tenor == "overnight" else tenor.upper()
+        facts.append(f"HKMA {hibor['period'] or ''} HIBOR {label} {hibor['value']}%".replace("  ", " "))
+    for fact in _bls_facts(payload):
+        label = "CPI-U" if fact["metric"] == "cpi_u" else "CES (SA, x1000)"
+        facts.append(f"BLS {fact['period']} {label} {fact['value']}")
     if not facts:
         return (
             "本次宏观数据未在采集时限内返回，因此该维度不参与方向判断。"
@@ -282,12 +336,14 @@ def _macro_dimension_code(payload: Mapping[str, Any], market: str = "") -> dict[
         ("dxy", macro.get("DXY") or {}, "price", None),
         ("us10y", macro.get("TNX") or {}, "price", "%"),
         ("risk_sentiment", macro.get("FEAR_GREED") or {}, "price", None),
-        ("hibor_1m", macro.get("HKMA") or {}, "one_month_pct", "%"),
     )
     for metric, source, field, unit in sources:
         value = _plain_number(source.get(field), 3 if unit == "%" else 2)
         if value is not None:
             facts.append({"metric": metric, "value": value, "unit": unit})
+    if hibor := _hibor_fact(macro):
+        facts.append(hibor)
+    facts.extend(_bls_facts(payload))
     context = {
         "HKStock": "hk_funding",
         "USStock": "us_risk_assets",
@@ -297,6 +353,20 @@ def _macro_dimension_code(payload: Mapping[str, Any], market: str = "") -> dict[
     return {"facts": facts, "context": context}
 
 
+def _option_expiry_line(options):
+    if options.get("scope") == "positioning_only" and options.get("expiry"):
+        ratios = [f"Put/Call {label} {value:.2f}" for field, label in (
+            ("put_call_volume_ratio", "Vol."), ("put_call_open_interest_ratio", "OI")
+        ) if (value := _finite_float(options.get(field))) is not None]
+        if ratios:
+            return " · ".join([options["expiry"], *ratios])
+    move = _finite_float(options.get("implied_move_pct"))
+    iv = _finite_float(options.get("nearest_atm_implied_volatility_pct"))
+    if options.get("expiry") and move is not None and iv is not None:
+        return f"{options['expiry']} · ATM IV {iv:.2f}% · ±{move:.2f}% (1σ)"
+    return ""
+
+
 def _hk_market_dimension_narrative(
     features: Mapping[str, Any],
     language: str,
@@ -304,6 +374,8 @@ def _hk_market_dimension_narrative(
     zh = str(language or "").lower().startswith("zh")
     market_specific = features.get("market_specific") or {}
     facts: list[str] = []
+    if option_line := _option_expiry_line(market_specific.get("options") or {}):
+        facts.append(option_line)
     southbound = market_specific.get("southbound_flow") or {}
     analysts = market_specific.get("analyst_expectations") or {}
     short_selling = market_specific.get("short_selling") or {}
@@ -382,9 +454,13 @@ def _us_market_dimension_narrative(features: Mapping[str, Any], language: str) -
         if count is not None:
             detail.append((f"{int(float(count))}位分析师" if zh else f"{int(float(count))} analysts"))
         facts.append(("分析师一致预期" if zh else "analyst consensus") + (f"（{'，'.join(detail)}）" if zh and detail else f" ({', '.join(detail)})" if detail else ""))
-    if options:
+    if option_line := _option_expiry_line(options):
+        facts.append(option_line)
+    elif options:
         expiry = options.get("expiry")
-        ratio = options.get("put_call_open_interest_ratio") or options.get("put_call_volume_ratio")
+        ratio = options.get("put_call_open_interest_ratio")
+        if ratio is None:
+            ratio = options.get("put_call_volume_ratio")
         iv = options.get("nearest_atm_implied_volatility_pct")
         detail = []
         if expiry:
@@ -419,7 +495,9 @@ def _us_market_dimension_narrative(features: Mapping[str, Any], language: str) -
         )
     joined = "、".join(facts) if zh else ", ".join(facts)
     suffix = (f"；仍缺少{len(missing)}类数据。" if zh else f"; {len(missing)} data categories remain missing.") if missing else "。" if zh else "."
-    return (f"当前覆盖{joined}{suffix}" if zh else f"Current coverage includes {joined}{suffix}")
+    coverage = f"当前覆盖{joined}{suffix}" if zh else f"Current coverage includes {joined}{suffix}"
+    breakdown = filing_details(filings, language) if filings and not insider else ""
+    return (" " if not zh else "").join(filter(None, (coverage, breakdown)))
 
 
 def _cn_market_dimension_narrative(features: Mapping[str, Any], language: str) -> str:
@@ -580,7 +658,7 @@ def _build_scenarios(
         {
             "case": "base",
             "probability": None,
-            "target_price": base_target,
+            "target_price": base_target or None,
             "trigger": "当前证据仍然分化，维持基准路径。" if zh else "Current evidence remains mixed or follows the central path.",
             "invalidation": None,
         },
@@ -773,6 +851,13 @@ def build_professional_report(
         macro_dimension,
     ]
 
+    if (market == "USStock" and collector_payload.get("research_evidence")
+            and not collector_payload.get("fundamental")
+            and not collector_payload.get("financial_periods")
+            and not (collector_payload.get("annual_revenue") or {}).get("points")):
+        dimensions[1]["status"] = "partial" if dimensions[1]["evidence_refs"] else "insufficient_data"
+        dimensions[1]["missing_data"] = ["financial_statements"]
+
     news_dimension = dimensions[2]
     news_observations = [item for item in observations if item["evidence_id"] in news_dimension["evidence_refs"]]
     sentiment_refs = _metric_refs(
@@ -804,7 +889,7 @@ def build_professional_report(
         market_missing = market_features.get("missing_capabilities") or []
         market_metric_prefixes = (
             (
-                "filings.hkex", "southbound_flow.snapshot", "short_selling.snapshot",
+                "filings.hkex", "southbound_flow.snapshot", "short_selling.snapshot", "options.snapshot",
                 "ccass.snapshot", "ah_premium.snapshot", "expectations.analyst", "security_profile.hk",
             )
             if market == "HKStock" else (
@@ -834,6 +919,8 @@ def build_professional_report(
         if market_missing and market_dimension["evidence_refs"]:
             market_dimension["status"] = "partial"
         dimensions.append(market_dimension)
+        if market in ("USStock", "HKStock") and collector_payload.get("research_evidence"):
+            apply_equity_explanations(dimensions, analysis_result, observations, report_language)
     elif market == "Crypto":
         market_features = prebuilt_market_features or {}
         crypto_quality = market_features.get("quality_flags") or {}
@@ -898,6 +985,17 @@ def build_professional_report(
     from app.research import build_research_intelligence
 
     scenarios = _build_scenarios(decision, current_price, trading_plan, market_data, report_language)
+    view = dict(analysis_result.get("research_view") or {})
+    if decision == "HOLD" and (view.get("opportunity") or {}).get("status") == "ready":
+        # Never pair an entry-now explanation with a gated HOLD. Evidence recovery
+        # can still supply a labelled summary when both scenarios have support.
+        view.pop("opportunity")
+    for scenario in scenarios:
+        case = view.get(scenario["case"] + "_case")
+        if case:
+            # A support or resistance used to trigger a thesis is not its profit target.
+            scenario.update(trigger=case["trigger"], invalidation=case["invalidation"],
+                            evidence_refs=case["evidence_refs"], target_price=None)
     research_intelligence = build_research_intelligence(
         collector_payload,
         quality=quality,
@@ -916,6 +1014,7 @@ def build_professional_report(
         "instrument": snapshot["instrument"],
         "decision_profile": {
             "decision": decision,
+            "model_decision": (analysis_result.get("llm_contract") or {}).get("model_decision"),
             "raw_decision": raw_decision,
             "market_bias": market_bias,
             "market_bias_score": market_bias_score,
@@ -932,6 +1031,7 @@ def build_professional_report(
             "score": float((analysis_result.get("consensus") or {}).get("consensus_score") or 0.0),
             "evidence_ids": _refs(observations, "market", "technical")[:12],
         },
+        "research_view": view or None,
         "executive_summary": normalize_report_text(analysis_result.get("summary") or ""),
         "dimensions": dimensions,
         "claims": claims,
@@ -953,9 +1053,20 @@ def build_professional_report(
             "effective_data_tier": effective_data_tier,
         },
         "model_version": analysis_result.get("model"),
-        "prompt_version": "professional_analysis_prompt_v1",
+        "prompt_version": "professional_analysis_prompt_v1.1",
         "scoring_version": analysis_result.get("score_source") or "deterministic_objective_v2",
     }
+    if analysis_result.get("research_note"):
+        report["research_note"] = analysis_result["research_note"]
+        metadata = analysis_result.get("note_metadata") or {}
+        supplied = bool(metadata.get("action_supplied")) and decision == raw_decision
+        report["methodology"].update(
+            llm_role="research_author", public_reads=analysis_result.get("public_reads", []),
+            note_incomplete=bool(metadata.get("note_incomplete")), action_supplied=supplied,
+            action_confidence_supplied=supplied and bool(metadata.get("action_confidence_supplied")),
+        )
+        report["prompt_version"] = "research_note_v1"
+    report = recover_report(report)
     # Validate when the strict contract is available. Returning ``model_dump``
     # keeps the Flask response JSON-compatible and avoids leaking model objects.
     try:
@@ -968,7 +1079,15 @@ def build_professional_report(
         report["contract_validation"] = {"valid": False, "error": str(exc)}
     else:
         report["contract_validation"] = {"valid": True, "error": None}
-    return normalize_report_text(report)
+    normalized = normalize_report_text(report)
+    if report.get("research_note"):
+        normalized["research_note"] = report["research_note"]
+    else:
+        normalized.pop("research_note", None)
+    if collector_payload.get("research_evidence"):
+        # Formatting the narrative must not rewrite the pinned evidence or its URLs.
+        normalized["evidence_snapshot"] = report["evidence_snapshot"]
+    return normalized
 
 
 __all__ = ["build_professional_report"]

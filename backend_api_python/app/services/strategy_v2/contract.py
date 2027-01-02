@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import math
 import os
+import threading
+from collections import OrderedDict, namedtuple
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
-from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping
 
@@ -31,8 +33,9 @@ from .instruments import (
     normalize_pool_reference,
     parse_instrument,
 )
+from .protection import ProtectionSpec
 from .frequencies import (
-    FREQUENCY_SECONDS,
+    FREQUENCY_SECONDS as FREQUENCY_SECONDS,
     SUPPORTED_SUBSCRIPTION_FREQUENCIES,
     unique_frequencies,
 )
@@ -56,7 +59,32 @@ V2_HANDLER_NAMES = (
     "on_rebalance",
 )
 
-STRATEGY_COMPILE_TIMEOUT_SECONDS = 10
+def _parse_compile_timeout_seconds(default: float = 10.0) -> float:
+    raw = os.getenv("STRATEGY_COMPILE_TIMEOUT_SECONDS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(10.0, value)
+
+
+def _parse_discovery_max_concurrency(default: int = 2) -> int:
+    raw = os.getenv("STRATEGY_DISCOVERY_MAX_CONCURRENCY")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+STRATEGY_COMPILE_TIMEOUT_SECONDS = _parse_compile_timeout_seconds()
+STRATEGY_DISCOVERY_MAX_CONCURRENCY = _parse_discovery_max_concurrency()
 STRATEGY_COMPILE_MEMORY_MB = 512
 MAX_STRATEGY_SOURCE_BYTES = 512 * 1024
 
@@ -408,7 +436,7 @@ def _compile_strategy_v2(
         raise StrategyV2ContractError("strategyV2.directionModeInvalid")
     direction_mode = declared_direction_mode or infer_direction_mode_from_code(raw)
     if not direction_mode and context.instruments and all(
-        item.market_type != "swap" for item in context.instruments
+        item.market_type != "swap" and item.market != "Futures" for item in context.instruments
     ):
         direction_mode = "long_only"
     direction_mode = normalize_direction_mode(direction_mode)
@@ -498,21 +526,105 @@ def _bind_static_target(
                 _bind_static_target(item, item_value, values)
 
 
-@lru_cache(maxsize=64)
-def _discover_strategy_isolated_cached(
-    code: str,
-    timeout: float,
-    max_memory_mb: int,
-) -> dict[str, Any]:
-    """Reuse successful immutable discovery snapshots for repeated backtests."""
-    result = safe_discover_strategy_isolated(
-        code,
-        timeout=timeout,
-        max_memory_mb=max_memory_mb,
-    )
-    if not result.get("success"):
-        raise _IsolatedDiscoveryFailure(result)
-    return result
+_CacheInfo = namedtuple("_CacheInfo", ["hits", "misses", "maxsize", "currsize"])
+
+
+class _InFlightDiscovery:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
+class _DiscoveryCoordinator:
+    """Lock-free-on-hit LRU cache with per-source singleflight and bounded cold starts."""
+
+    def __init__(self, *, maxsize: int = 64, max_concurrency: int = 2) -> None:
+        self.maxsize = max(1, int(maxsize))
+        self.max_concurrency = max(1, int(max_concurrency))
+        self._lock = threading.Lock()
+        self._semaphore = threading.Semaphore(self.max_concurrency)
+        self._cache: OrderedDict[tuple[str, float, int], dict[str, Any]] = OrderedDict()
+        self._in_flight: dict[tuple[str, float, int], _InFlightDiscovery] = {}
+        self._generation = 0
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(
+        self,
+        code: str,
+        timeout: float,
+        max_memory_mb: int,
+    ) -> dict[str, Any]:
+        """Reuse successful immutable discovery snapshots for repeated backtests."""
+        key = (code, timeout, max_memory_mb)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                self._hits += 1
+                return cached
+            flight = self._in_flight.get(key)
+            if flight is not None:
+                self._hits += 1
+                is_owner = False
+            else:
+                self._misses += 1
+                flight = _InFlightDiscovery()
+                self._in_flight[key] = flight
+                generation = self._generation
+                is_owner = True
+
+        if not is_owner:
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.result or {}
+
+        try:
+            with self._semaphore:
+                result = safe_discover_strategy_isolated(
+                    code,
+                    timeout=timeout,
+                    max_memory_mb=max_memory_mb,
+                )
+            if not result.get("success"):
+                raise _IsolatedDiscoveryFailure(result)
+            flight.result = result
+            with self._lock:
+                if self._generation == generation:
+                    self._cache[key] = result
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self.maxsize:
+                        self._cache.popitem(last=False)
+                if self._in_flight.get(key) is flight:
+                    self._in_flight.pop(key, None)
+            return result
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                if self._in_flight.get(key) is flight:
+                    self._in_flight.pop(key, None)
+            raise
+        finally:
+            flight.done.set()
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        with self._lock:
+            return _CacheInfo(self._hits, self._misses, self.maxsize, len(self._cache))
+
+
+_discover_strategy_isolated_cached = _DiscoveryCoordinator(
+    maxsize=64,
+    max_concurrency=STRATEGY_DISCOVERY_MAX_CONCURRENCY,
+)
 
 
 def _validate_safe_module_top_level(code: str) -> None:
@@ -816,6 +928,10 @@ def _validate_strategy_api_calls(code: str) -> None:
             )
         if call_name in _ORDER_API_ARGUMENTS and call_owner in {"", "context"}:
             _validate_order_call(node, call_name, static_values)
+        elif call_name == "set_default_protection" and call_owner in {"", "context"}:
+            if node.args:
+                raise StrategyV2ContractError("strategyV2.apiCallInvalid:set_default_protection:keywordOnly")
+            validate_protection_keys(_call_keywords(node), call_name)
         elif call_name in {"get_history", "history"} and call_owner == "":
             _validate_get_history_call(node, call_name, static_values)
         elif call_name == "history" and call_owner == "data":
@@ -888,12 +1004,61 @@ def _validate_strategy_api_calls(code: str) -> None:
                     )
 
 
+def handler_calls(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+
+    class FunctionBodyVisitor(ast.NodeVisitor):
+        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+            calls.append(node)
+            self.generic_visit(node)
+
+        def visit_FunctionDef(self, _node: ast.FunctionDef) -> None:  # noqa: N802
+            return
+
+        def visit_AsyncFunctionDef(self, _node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+            return
+
+        def visit_Lambda(self, _node: ast.Lambda) -> None:  # noqa: N802
+            return
+
+    visitor = FunctionBodyVisitor()
+    for statement in function.body:
+        visitor.visit(statement)
+    return calls
+
+
+def _known_mapping(values: object) -> Mapping:
+    if isinstance(values, ast.Dict):
+        return {
+            key.value: value for key, value in zip(values.keys, values.values)
+            if isinstance(key, ast.Constant)
+        }
+    return values if isinstance(values, Mapping) else {}
+
+
+def validate_protection_keys(values: object, api: str) -> None:
+    """Validate known literal keys during compilation and dynamic keys before queueing."""
+    rules = _known_mapping(values)
+    unknown = set(rules) - set(ProtectionSpec.__dataclass_fields__) - {"trailing"}
+    trailing = _known_mapping(rules.get("trailing"))
+    for key in set(trailing) - {"pct", "points", "activation_pct", "activation_points"}:
+        unknown.add(f"trailing.{key}")
+    if unknown:
+        raise StrategyV2ContractError(
+            f"strategyV2.apiCallInvalid:{api}:unsupportedArgument:{min(map(str, unknown))}"
+        )
+
+
 def _validate_initialize_context_params(tree: ast.AST) -> None:
     for node in tree.body if isinstance(tree, ast.Module) else ():
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != "initialize":
             continue
         positional = [*node.args.posonlyargs, *node.args.args]
         context_name = positional[0].arg if positional else "context"
+        for call in handler_calls(node):
+            name, owner = _api_call_identity(call)
+            if name == "set_default_protection" and owner in {"", context_name}:
+                raise StrategyV2ContractError("strategyV2.aiDefaultProtectionInitializeUnsupported")
         for child in ast.walk(node):
             if (
                 isinstance(child, ast.Attribute)
@@ -1076,6 +1241,8 @@ def _validate_order_call(
 ) -> None:
     required = _ORDER_API_ARGUMENTS[call_name]
     keywords = _call_keywords(node)
+    if "protection" in keywords:
+        validate_protection_keys(keywords["protection"], call_name)
     unsupported = sorted(set(keywords) - set(required) - _ORDER_API_OPTION_NAMES)
     if unsupported:
         raise StrategyV2ContractError(

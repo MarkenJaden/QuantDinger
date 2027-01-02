@@ -73,14 +73,52 @@ def on_rebalance(context, data):
     assert "dictionary mapping canonical instruments" in PORTFOLIO_STRATEGY_SYSTEM_PROMPT
 
 
+@pytest.mark.parametrize("prefix", ["", "context."])
+def test_initialize_cannot_set_entry_defaults(prefix):
+    code = source(extra_initialize=f"    {prefix}set_default_protection(stop_loss_pct=0.03)")
+    for check in (compile_strategy_v2, lambda value: validate_generated_strategy(
+            value, asset_type="script", context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss")):
+        with pytest.raises(StrategyV2ContractError, match="aiDefaultProtectionInitializeUnsupported"):
+            check(code)
+
+
+def test_default_protection_is_validated_and_applied_before_entry():
+    system, _ = build_strategy_system_prompt(context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss", asset_type="script")
+    assert "Never call it in `initialize`" in system
+    code = source(body=f'''    set_default_protection(stop_loss_pct=0.03)
+    order_target_percent("{SYMBOL}", 0.2, position_side="long", reason="entry")
+    set_default_protection()''')
+    live = StrategyV2LiveSession(code=code, frames=frames(), initial_capital=10000)
+    assert live.process(frames())[0][0].protection.stop_loss_pct == pytest.approx(0.03)
+    assert live.context._default_protection is None
+    with pytest.raises(StrategyV2ContractError, match="unsupportedArgument:stop_los_pct"):
+        compile_strategy_v2(code.replace("stop_loss_pct", "stop_los_pct"))
+    with pytest.raises(StrategyV2ContractError, match="keywordOnly"):
+        compile_strategy_v2(code.replace("stop_loss_pct=", ""))
+
+
+@pytest.mark.parametrize("rules, field", [
+    ({"stop_los_pct": 0.03}, "stop_los_pct"),
+    ({"trailing": {"activation_pct": 0.1, "stop_pct": 0.02}}, "trailing.stop_pct"),
+])
+def test_invalid_protection_map_cannot_silently_leave_an_entry_unprotected(rules, field):
+    code = source(body=f'    order_target_percent("{SYMBOL}", 0.2, position_side="long", protection={rules!r})')
+    with pytest.raises(StrategyV2ContractError, match=f"unsupportedArgument:{field}"):
+        compile_strategy_v2(code)
+    live = StrategyV2LiveSession(code=source(), frames=frames(), initial_capital=10000)
+    with pytest.raises(StrategyV2ContractError, match=f"unsupportedArgument:{field}"):
+        live.context.order_target_percent(SYMBOL, 0.2, position_side="long", protection=rules)
+    assert live.context.flush_orders() == []
+
+
 def test_default_protection_alone_does_not_pass_swap_entry_leg_validation():
     code = source(body=f'''    set_default_protection(stop_loss_pct=0.03)
     order_target_percent("{SYMBOL}", 0.2, position_side="long", reason="entry")''')
     with pytest.raises(StrategyV2ContractError, match="aiProtectionEntryLegsRequired:long"):
-        validate_generated_strategy(code, asset_type="script", prompt="Add stop loss")
+        validate_generated_strategy(code, asset_type="script", context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss")
     protected = code.replace('reason="entry")', 'reason="entry", stop_loss_pct=0.03)')
-    validate_generated_strategy(protected, asset_type="script", prompt="Add stop loss")
-    system, _ = build_strategy_system_prompt(prompt="Add stop loss", asset_type="script")
+    validate_generated_strategy(protected, asset_type="script", context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss")
+    system, _ = build_strategy_system_prompt(context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss", asset_type="script")
     assert "each required entry leg must carry effective protection directly" in system
 
 
@@ -92,7 +130,7 @@ def test_native_bar_protection_uses_high_low_and_conservative_conflict_priority(
                                              open_price=100, high_price=110, low_price=90)
     assert decision.reason == "stop_loss"
     assert decision.price == 97
-    system, _ = build_strategy_system_prompt(prompt="Add stop loss", asset_type="script")
+    system, _ = build_strategy_system_prompt(context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss", asset_type="script")
     assert "open/high/low" in system
     assert "not a close-only signal exit" in system
 
@@ -100,6 +138,7 @@ def test_native_bar_protection_uses_high_low_and_conservative_conflict_priority(
 def test_protection_v2_prompt_documents_absolute_points_and_partial_exit():
     system, _ = build_strategy_system_prompt(
         prompt="Add an absolute stop, trailing points, and a partial exit",
+        context={"strategyCapabilities": ["protection"]},
         asset_type="script",
     )
 
@@ -115,7 +154,7 @@ def test_ai_protection_validation_accepts_zero_as_trigger_fraction_inheritance()
         "{SYMBOL}", 0.2, position_side="long", reason="entry",
         stop_loss_pct=0.03, exit_fraction=0.5, stop_loss_exit_fraction=0,
     )''')
-    validate_generated_strategy(code, asset_type="script", prompt="Add stop loss")
+    validate_generated_strategy(code, asset_type="script", context={"strategyCapabilities": ["protection"]}, prompt="Add stop loss")
 
 
 def test_lifecycle_dispatch_differs_between_backtest_and_live():

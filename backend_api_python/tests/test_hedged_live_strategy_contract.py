@@ -104,6 +104,35 @@ class _Db:
         return None
 
 
+@pytest.mark.parametrize("case", ["paper", "live", "custom", "futures", "manual", "plain", "short", "mismatch"])
+def test_only_verified_paper_managers_share_a_subscription(monkeypatch, case):
+    from app.services import exchange_execution
+    from app.services.openapi_brokers.forthright import GATEWAYS
+
+    def manager(sid):
+        return dict(id=sid, exchange_config={"credential_id": 17}, trading_config={
+            "ai_investment": dict(frequency="adaptive", market="HKStock", pool_code="hk_hsi")})
+
+    target, other = manager(10), manager(11)
+    symbol = "00005.HK" if case == "plain" else "UNIVERSE:POOL:HK_HSI"
+    if case == "manual":
+        other["trading_config"].clear()
+    if case == "mismatch":
+        target["trading_config"]["ai_investment"]["pool_code"] = "different"
+    monkeypatch.setenv("FORTHRIGHT_GATEWAY_URL", "https://invalid.example" if case == "custom"
+                       else GATEWAYS["live" if case == "live" else "sandbox"])
+    monkeypatch.setattr(exchange_execution, "resolve_exchange_config", lambda *_a, **_kw: dict(
+        exchange_id="forthright", account_type="futures" if case == "futures" else "securities"))
+    monkeypatch.setattr(strategy_live_guard, "get_db_connection", lambda: _Db(_Cursor([{"id": 11}])))
+    monkeypatch.setattr(strategy_live_guard, "get_strategy_service", lambda: type(
+        "Service", (), {"get_strategy": lambda *_a, **_kw: other})())
+    monkeypatch.setattr(strategy_live_guard, "strategy_live_lock_key",
+                        lambda *_: (7, 17, "forthright", "mixed", symbol, "long"))
+    monkeypatch.setattr(strategy_live_guard, "resolve_strategy_direction_mode",
+                        lambda *_: "both" if case == "short" else "long_only")
+    assert (strategy_live_guard.find_live_strategy_conflict(target, 7) is None) == (case == "paper")
+
+
 def test_live_lock_allows_opposite_leg_and_rejects_same_leg(monkeypatch):
     target = _strategy(10, "long")
     others = {
@@ -131,6 +160,21 @@ def test_live_lock_allows_opposite_leg_and_rejects_same_leg(monkeypatch):
     conflict = strategy_live_guard.find_live_strategy_conflict(target, 7)
     assert conflict["strategy_id"] == 12
     assert conflict["position_side"] == "long"
+
+
+@pytest.mark.parametrize("products", [[], [{"market": "Crypto", "exchange_id": "binance"}]])
+def test_unavailable_credential_cannot_inherit_product_or_strategy_venue(monkeypatch, products):
+    from app.services import exchange_execution
+
+    executor = TradingExecutor()
+    monkeypatch.setattr(executor, "_load_strategy", lambda _sid: {
+        "execution_mode": "live", "user_id": 7, "market_type": "spot",
+        "exchange_config": {"credential_id": 8, "exchange_id": "okx"},
+        "trading_config": {"instrument_products": products},
+    })
+    monkeypatch.setattr(exchange_execution, "_load_credential_config", lambda *_args, **_kwargs: {})
+    with pytest.raises(RuntimeError, match="strategyV2.credentialRequired"):
+        executor._preflight_live_strategy(20)
 
 
 def test_swap_preflight_fails_closed_when_position_mode_is_unknown(monkeypatch):
@@ -784,6 +828,11 @@ def test_stop_strategy_cancels_resting_grid_orders_even_without_live_thread(monk
     import app.services.trading_executor as trading_executor_module
 
     cancelled = []
+    cleanup = []
+    monkeypatch.setattr(trading_executor_module, "finish_active_strategy_runs",
+                        lambda sid, **kwargs: cleanup.append(("finish", sid)))
+    monkeypatch.setattr("app.services.virtual_trading.cancel_virtual_limit_orders",
+                        lambda sid: cleanup.append(("cancel", sid)))
     monkeypatch.setattr(
         grid_runner_module,
         "shutdown_grid_for_strategy",
@@ -799,6 +848,7 @@ def test_stop_strategy_cancels_resting_grid_orders_even_without_live_thread(monk
 
     assert executor.stop_strategy(77, persist_status=False) is True
     assert cancelled == [77]
+    assert cleanup == [("finish", 77), ("cancel", 77)]
 
 
 @dataclass

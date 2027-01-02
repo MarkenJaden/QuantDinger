@@ -32,6 +32,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
+from app.utils.timeutil import utc_now_naive
 from app.services.billing_service import BillingError, get_billing_service
 
 logger = get_logger(__name__)
@@ -98,7 +99,7 @@ def submit_job(
     the job row so reconnecting clients can replay the latest snapshot.
     """
     job_id = _new_job_id()
-    created_at = datetime.utcnow()
+    created_at = utc_now_naive()
     request_payload = dict(request_payload)
     with get_db_connection() as db:
         cur = db.cursor()
@@ -120,6 +121,14 @@ def submit_job(
         if kind == "backtest":
             request_payload["__billing"] = get_billing_service().consume_in_transaction(
                 cur, int(user_id), "backtest", f"agent-backtest:{job_id}")
+        elif kind == "backtest_batch":
+            from app.services.backtest_batch import validate_candidates
+            candidates = validate_candidates(request_payload.get("candidates"), request_payload.get("params") or {})
+            request_payload["__billing"] = {"items": [
+                get_billing_service().consume_in_transaction(
+                    cur, int(user_id), "backtest", f"agent-backtest:{job_id}:{index}")
+                for index in range(1, len(candidates) + 1)
+            ]}
         cur.execute(
             """
             INSERT INTO qd_agent_jobs
@@ -138,7 +147,7 @@ def submit_job(
     accepts_progress = _runner_accepts_progress(runner)
 
     def _run() -> None:
-        if not _set_status(job_id, "running", started_at=datetime.utcnow()):
+        if not _set_status(job_id, "running", started_at=utc_now_naive()):
             return
         row = get_job_for_worker(job_id)
         if row and row.get("status") == "cancelled":
@@ -149,7 +158,9 @@ def submit_job(
         try:
             if accepts_progress:
                 def _on_progress(snapshot: Any) -> None:
-                    if is_job_cancelled(job_id):
+                    if kind == "backtest_batch":
+                        _record_batch_completion(job_id, snapshot)
+                    if is_job_terminated(job_id):
                         raise JobCancelledError("JOB_CANCELLED")
                     if not isinstance(snapshot, dict):
                         snapshot = {"value": snapshot}
@@ -202,9 +213,10 @@ def submit_job(
                          "created_at": created_at.isoformat() + "Z", "request": request_payload})
 
 
-def is_job_cancelled(job_id: str) -> bool:
+def is_job_terminated(job_id: str) -> bool:
+    """Stop cooperative execution after cancellation, expiry or loss of its row."""
     row = get_job_for_worker(job_id)
-    return bool(row and row.get("status") == "cancelled")
+    return row is None or row.get("status") in {"cancelled", "failed", "succeeded"}
 
 
 def _request_dict(row: dict) -> dict:
@@ -233,7 +245,7 @@ def record_completed_job(
 ) -> dict:
     """Persist a completed synchronous agent action for idempotent replay."""
     job_id = _new_job_id()
-    now = datetime.utcnow()
+    now = utc_now_naive()
     with get_db_connection() as db:
         cur = db.cursor()
         cur.execute(
@@ -434,12 +446,41 @@ def _set_failure(job_id: str, error: str) -> bool:
     return _finish_job(job_id, "failed", error=error[:6000])
 
 
+def _record_batch_completion(job_id: str, event: Any) -> None:
+    """Settle completed candidates before checking for subsequent cancellation."""
+    if not isinstance(event, dict) or event.get("phase") not in {"completed", "candidate_completed"}:
+        return
+    if not event.get("runId") or not event.get("candidate"):
+        return
+    with get_db_connection() as db:
+        cur = db.cursor()
+        try:
+            cur.execute("SELECT status, request FROM qd_agent_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+            row = cur.fetchone()
+            if not row or row.get("status") not in {"queued", "running"}:
+                return
+            payload = _request_dict(row)
+            items = (payload.get("__billing") or {}).get("items") or []
+            index = int(event["candidate"]) - 1
+            if not 0 <= index < len(items):
+                raise ValueError("Invalid batch completion index")
+            run_id = int(event["runId"])
+            if items[index].get("runId") == run_id:
+                return
+            items[index]["runId"] = run_id
+            cur.execute("UPDATE qd_agent_jobs SET request = %s::jsonb WHERE job_id = %s",
+                        (json.dumps(payload, default=str), job_id))
+            db.commit()
+        finally:
+            cur.close()
+
+
 def _finish_job(job_id: str, status: str, *, result: Any = None,
                 error: Optional[str] = None, user_id: Optional[int] = None) -> bool:
     """Commit the terminal state and any refund in one transaction."""
     with get_db_connection() as db:
         cur = db.cursor()
-        cur.execute("SELECT user_id, status, request FROM qd_agent_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+        cur.execute("SELECT user_id, status, request, kind FROM qd_agent_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
         row = cur.fetchone()
         if not row or (user_id is not None and int(row["user_id"]) != int(user_id)) or row["status"] not in {"queued", "running"}:
             db.commit()
@@ -449,9 +490,17 @@ def _finish_job(job_id: str, status: str, *, result: Any = None,
         charge = payload.get("__billing")
         if charge is not None:
             if status != "succeeded":
-                charge = get_billing_service().refund_in_transaction(cur, int(row["user_id"]), charge)
+                if "items" in charge:
+                    charge = {"items": [item if item.get("runId") else
+                                        get_billing_service().refund_in_transaction(cur, int(row["user_id"]), item)
+                                        for item in charge["items"]]}
+                else:
+                    charge = get_billing_service().refund_in_transaction(cur, int(row["user_id"]), charge)
                 payload["__billing"] = charge
             result = {**(result if isinstance(result, dict) else {}), "billing": charge}
+        if status == "succeeded" and row.get("kind") == "backtest":
+            from app.services.backtest_job_storage import reference_result
+            result = reference_result(cur, row["user_id"], result)
         cur.execute("""UPDATE qd_agent_jobs SET status = %s, result = %s::jsonb,
             error = %s, request = %s::jsonb, progress = %s::jsonb,
             finished_at = NOW() WHERE job_id = %s""",
@@ -475,7 +524,8 @@ def get_job(job_id: str, *, user_id: int) -> Optional[dict]:
             """,
             (job_id, int(user_id)),
         )
-        row = cur.fetchone()
+        from app.services.backtest_job_storage import hydrate_job
+        row = hydrate_job(cur, cur.fetchone())
         cur.close()
     if row and "__billing" in _request_dict(row):
         row["billing"] = _request_dict(row)["__billing"]
@@ -496,7 +546,8 @@ def get_job_for_worker(job_id: str) -> Optional[dict]:
                 """,
                 (job_id,),
             )
-            return cur.fetchone()
+            from app.services.backtest_job_storage import hydrate_job
+            return hydrate_job(cur, cur.fetchone())
         finally:
             cur.close()
 

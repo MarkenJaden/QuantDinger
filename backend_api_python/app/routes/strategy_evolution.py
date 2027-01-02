@@ -21,6 +21,8 @@ _service: StrategyEvolutionService | None = None
 _PUBLIC_VALIDATION_MESSAGES = {
     code: code
     for code in (
+        "evolutionAi.sourceChanged",
+        "evolutionAi.evaluationModeInvalid",
         "strategyEvolution.dateRangeInvalid",
         "strategyEvolution.endDateRequired",
         "strategyEvolution.methodUnsupported",
@@ -109,6 +111,7 @@ def preflight_strategy_evolution():
 def run_strategy_evolution():
     try:
         payload = request.get_json(silent=True) or {}
+        StrategyEvolutionService.require_source(int(g.user_id), payload.get("sourceId"))
         job_payload = {**payload, "__userId": int(g.user_id)}
         receipt = agent_jobs.submit_job(
             user_id=int(g.user_id),
@@ -182,13 +185,8 @@ def cancel_strategy_evolution_job(job_id: str):
 
 
 def _run_evolution_job(payload, on_progress):
-    request_payload = dict(payload or {})
-    user_id = int(request_payload.pop("__userId"))
-    return get_strategy_evolution_service().run(
-        user_id=user_id,
-        payload=request_payload,
-        on_progress=on_progress,
-    )
+    from app.services.strategy_evolution.jobs import run_evolution_job
+    return run_evolution_job(payload, on_progress, service=get_strategy_evolution_service())
 
 
 def _public_job(row, *, include_result: bool = True):
@@ -207,7 +205,7 @@ def _public_job(row, *, include_result: bool = True):
         request_payload = {
             key: value
             for key, value in request_payload.items()
-            if key in {"sourceId", "startDate", "endDate", "initialCapital", "commission", "slippage", "parameterSpace", "config"}
+            if key in {"sourceId", "startDate", "endDate", "initialCapital", "commission", "slippage", "parameterSpace", "config", "goal", "locale"}
         }
     else:
         request_payload = None

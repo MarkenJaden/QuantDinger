@@ -57,9 +57,11 @@ def parse_binance(
         return []
     qty = as_float(data.get("l"))
     trade_id = str(data.get("t") or "")
-    if qty <= 0 or trade_id in {"", "-1"}:
-        return []
     status = normalize_status(data.get("X"))
+    if qty <= 0 or trade_id in {"", "-1"}:
+        if status != "rejected":
+            return []
+        trade_id = ""
     fees = aggregate_commissions([
         {"commission": data.get("n"), "commissionAsset": data.get("N")},
     ], trade_id, qty)
@@ -107,7 +109,7 @@ def parse_okx(payload: Dict[str, Any]) -> List[ExecutionEvent]:
             continue
         qty = as_float(item.get("fillSz"))
         fill_id = str(item.get("tradeId") or item.get("fillId") or "")
-        if qty <= 0 and not fill_id:
+        if qty <= 0 and not fill_id and normalize_status(item.get("state")) != "rejected":
             continue
         cumulative_fees = str(arg.get("channel")) == "orders" and item.get("fee") not in (None, "")
         fee_ccy = item.get("feeCcy") if cumulative_fees else item.get("fillFeeCcy")
@@ -233,10 +235,14 @@ def parse_bitget(payload: Dict[str, Any]) -> List[ExecutionEvent]:
                 item.get("fillQty")
                 or item.get("baseVolume")
                 or item.get("execQty")
-                or item.get("size")
+                or (item.get("size") if not is_order else None)
             )
         fill_id = str(item.get("tradeId") or item.get("execId") or "")
-        if qty <= 0 and not fill_id:
+        cumulative_qty = as_float(item.get("cumExecQty") or item.get("accBaseVolume"))
+        rejected = is_order and normalize_status(item.get("orderStatus") or item.get("status")) == "rejected"
+        if rejected:
+            qty = cumulative_qty
+        if qty <= 0 and not fill_id and not (is_order and cumulative_qty > 0) and not rejected:
             continue
         fees: List[FeeComponent] = []
         details = item.get("feeDetail")
@@ -263,9 +269,9 @@ def parse_bitget(payload: Dict[str, Any]) -> List[ExecutionEvent]:
             ExecutionEvent(
                 exchange_id="bitget",
                 market_type="spot" if is_spot else "swap",
-                symbol=normalize_symbol(item.get("symbol") or arg.get("symbol") or arg.get("instId")),
+                symbol=normalize_symbol(item.get("symbol") or item.get("instId") or arg.get("symbol") or arg.get("instId")),
                 exchange_order_id=str(item.get("orderId") or item.get("ordId") or ""),
-                client_order_id=str(item.get("clientOid") or item.get("clOrdId") or ""),
+                client_order_id=str(item.get("clientOid") or item.get("clientOId") or item.get("clOrdId") or ""),
                 exchange_fill_id=fill_id,
                 side=str(item.get("side") or "").lower(),
                 position_side=str(item.get("posSide") or item.get("holdSide") or "").lower(),
@@ -279,7 +285,7 @@ def parse_bitget(payload: Dict[str, Any]) -> List[ExecutionEvent]:
                     or item.get("price")
                 ),
                 quantity=qty,
-                cumulative_quantity=as_float(item.get("cumExecQty") or item.get("accBaseVolume")),
+                cumulative_quantity=cumulative_qty,
                 cumulative_average_price=as_float(item.get("avgPrice") or item.get("priceAvg")) if is_order else 0.0,
                 fees_cumulative=is_order and isinstance(details, list),
                 realized_pnl=as_float(item.get("execPnl") or item.get("profit")) if item.get("execPnl") not in (None, "") or item.get("profit") not in (None, "") else None,
@@ -416,7 +422,7 @@ def parse_alpaca(payload: Dict[str, Any]) -> List[ExecutionEvent]:
         return []
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     event_name = str(data.get("event") or "")
-    if event_name not in {"fill", "partial_fill"}:
+    if event_name not in {"fill", "partial_fill", "rejected"}:
         return []
     order = data.get("order") if isinstance(data.get("order"), dict) else {}
     qty = as_float(data.get("qty"))
@@ -436,7 +442,7 @@ def parse_alpaca(payload: Dict[str, Any]) -> List[ExecutionEvent]:
             client_order_id=str(order.get("client_order_id") or ""),
             exchange_fill_id=event_id,
             side=str(order.get("side") or "").lower(),
-            order_status="filled" if event_name == "fill" else "partial",
+            order_status=normalize_status(event_name),
             price=as_float(data.get("price") or order.get("filled_avg_price")),
             quantity=qty,
             cumulative_quantity=cumulative,

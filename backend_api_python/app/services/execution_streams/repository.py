@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from app.services.execution_streams.events import ExecutionEvent, normalize_symbol
 from app.services.exchange_execution import coalesce_exchange_config_from_payload
 from app.utils.db import get_db_connection
+from app.utils.db_postgres import order_step_connection
 
 
 class ExecutionEventRepository:
@@ -32,11 +33,12 @@ class ExecutionEventRepository:
     ) -> int:
         if not owner_type or int(owner_id or 0) <= 0:
             return 0
-        binding_id = 0
-        with get_db_connection() as db:
+        # An execution event must see the binding and its new identifiers together.
+        with order_step_connection(get_db_connection, single_statement=True) as db:
             cur = db.cursor()
             cur.execute(
                 """
+                WITH binding AS (
                 INSERT INTO qd_live_order_bindings
                 (credential_id, exchange_id, market_type, owner_type, owner_id,
                  user_id, strategy_id, pending_order_id, strategy_run_id,
@@ -59,6 +61,19 @@ class ExecutionEventRepository:
                     observed_filled = GREATEST(qd_live_order_bindings.observed_filled, EXCLUDED.observed_filled),
                     updated_at = NOW()
                 RETURNING id
+                ), identifiers AS (
+                    INSERT INTO qd_live_order_binding_identifiers
+                        (binding_id, identifier_type, identifier_value, role)
+                    SELECT binding.id, incoming.kind, incoming.value, 'entry'
+                    FROM binding CROSS JOIN (VALUES
+                        ('client_order_id', %s), ('exchange_order_id', %s)
+                    ) AS incoming(kind, value)
+                    WHERE incoming.value <> ''
+                    ON CONFLICT (binding_id, identifier_type, identifier_value)
+                    DO UPDATE SET role = EXCLUDED.role
+                    WHERE qd_live_order_binding_identifiers.role IS DISTINCT FROM EXCLUDED.role
+                )
+                SELECT id FROM binding
                 """,
                 (
                     int(credential_id or 0),
@@ -76,18 +91,14 @@ class ExecutionEventRepository:
                     str(client_order_id or ""),
                     str(exchange_order_id or ""),
                     float(observed_filled or 0.0),
+                    str(client_order_id or "").strip(),
+                    str(exchange_order_id or "").strip(),
                 ),
             )
             row = cur.fetchone() or {}
             binding_id = int(row.get("id") or 0)
             db.commit()
             cur.close()
-        identifiers = []
-        if client_order_id:
-            identifiers.append(("client_order_id", client_order_id))
-        if exchange_order_id:
-            identifiers.append(("exchange_order_id", exchange_order_id))
-        self.register_identifiers(binding_id, identifiers, role="entry")
         return binding_id
 
     def register_identifiers(
@@ -243,6 +254,9 @@ class ExecutionEventRepository:
                     )
             db.commit()
             cur.close()
+        if event_id:
+            from app.services.account_changes import publish_account_change
+            publish_account_change(event.user_id, event.credential_id)
         return event_id or None
 
     def pending(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -597,6 +611,21 @@ class ExecutionEventRepository:
         data.update(credential_id=credential_id, exchange_id=exchange_id, market_type=market_type)
         return data
 
+    def defer_binding_lookup(self, event_id: int, delay_seconds: float) -> None:
+        """Yield a pending slot without marking a projection failure or a fill."""
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE qd_execution_events
+                SET next_attempt_at = NOW() + %s * INTERVAL '1 second'
+                WHERE id = %s AND processed_at IS NULL AND next_attempt_at <= NOW()
+                """,
+                (float(delay_seconds), int(event_id)),
+            )
+            db.commit()
+            cur.close()
+
     def mark_processed(self, event_id: int) -> None:
         with get_db_connection() as db:
             cur = db.cursor()
@@ -605,11 +634,16 @@ class ExecutionEventRepository:
                 UPDATE qd_execution_events
                 SET processed_at = NOW(), process_error = ''
                 WHERE id = %s
+                RETURNING user_id, credential_id
                 """,
                 (int(event_id),),
             )
+            owner = cur.fetchone() or {}
             db.commit()
             cur.close()
+        if owner:
+            from app.services.account_changes import publish_account_change
+            publish_account_change(owner.get("user_id"), owner.get("credential_id"))
 
     def mark_failed(self, event_id: int, error: str) -> None:
         with get_db_connection() as db:

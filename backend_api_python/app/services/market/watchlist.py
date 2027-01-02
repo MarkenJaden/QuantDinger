@@ -3,7 +3,7 @@
 import re
 from typing import Optional
 
-from app.services.market.assets import AssetResolutionError, get_asset_capabilities, get_market_asset
+from app.services.market.assets import AssetResolutionError, active_product_contexts, get_asset_capabilities, get_market_asset
 from app.utils.db import get_db_connection
 
 VALID_MARKETS = frozenset({
@@ -50,14 +50,12 @@ def list_watchlist(user_id: int) -> list[dict]:
         rows = [dict(row) for row in (cur.fetchall() or [])]
         cur.close()
 
+    products = active_product_contexts(row["asset_id"] for row in rows)
     for row in rows:
-        try:
-            capabilities = get_asset_capabilities(int(row.get("asset_id") or 0))
-        except AssetResolutionError:
-            capabilities = {"market_types": [], "exchange_ids": [], "contexts": []}
-        row["market_types"] = capabilities.get("market_types") or []
-        row["exchange_ids"] = capabilities.get("exchange_ids") or []
-        row["product_count"] = len(capabilities.get("contexts") or [])
+        contexts = products.get(int(row["asset_id"]), [])
+        row["market_types"] = sorted({p["market_type"] for p in contexts})
+        row["exchange_ids"] = sorted({p["exchange_id"] for p in contexts if p["exchange_id"]})
+        row["product_count"] = len(contexts)
     return rows
 
 
@@ -73,9 +71,21 @@ def add_watchlist_item(
     try:
         asset = get_market_asset(asset_id=int(asset_id))
     except AssetResolutionError as exc:
-        return False, str(exc)
+        from app.utils.public_errors import public_error_message
+        return False, public_error_message(exc, {"market.assetAmbiguous", "market.assetNotFound"}, "market.assetNotFound")
     if not asset:
         return False, "market.assetNotFound"
+    if asset.get('market') == 'Futures':
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime('%Y%m%d')
+        contexts = get_asset_capabilities(int(asset['asset_id'])).get('contexts') or []
+        def active_contract(context):
+            meta = context.get('product_meta') or {}
+            expiry = str(meta.get('expiry') or '')
+            last_trade = str(meta.get('last_trade_date') or expiry).replace('-', '')
+            return bool(re.fullmatch(r'\d{8}', expiry) and expiry >= today and last_trade >= today)
+        if not any(active_contract(context) for context in contexts):
+            return False, "market.assetNotFound"
 
     with get_db_connection() as db:
         cur = db.cursor()

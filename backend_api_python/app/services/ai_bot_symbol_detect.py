@@ -1,32 +1,9 @@
-"""
-Detect (market_category, symbol) from a free-form user prompt for the AI
-trading-bot recommender.
-
-Used by app/routes/strategy.py::ai_generate_strategy (intent='bot_recommend')
-so the LLM can be fed real K-line data for the symbol the user mentioned.
-Previously this lived inline in the route as a 24-entry crypto-only map,
-which meant XAU / EUR/USD / TSLA fell through and the LLM had to hallucinate
-price ranges for grid bots — leading to nonsense upper/lower bounds and
-broken grids.
-
-Design:
-  - Try a multi-market lookup table first (covers the common, well-known
-    tickers the LLM is most likely to be asked about).
-  - Fall back to regex patterns scoped per market so we can detect things
-    like "EUR/USD 走势" even if the pair isn't in the table.
-  - Return the *normalized* symbol (BTC -> BTC/USDT, EURUSD -> EUR/USD,
-    XAUUSD -> XAU/USD) so the kline data source receives the exact form it
-    expects.
-
-Public API:
-  detect_market_and_symbol(prompt: str) -> Optional[Tuple[str, str]]
-    where the first element is one of 'Crypto', 'USStock', 'Forex' and the
-    second is the canonical symbol for the kline data source.
-"""
+"""Resolve the requested bot instrument before fetching market data."""
 from __future__ import annotations
 
+import json
 import re
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 
 # --- Lookup tables ----------------------------------------------------------
@@ -65,7 +42,6 @@ _CRYPTO_MAP = {
     "SHIB": "SHIB/USDT", "SHIBA": "SHIB/USDT",
     "TON": "TON/USDT",
     "INJ": "INJ/USDT",
-    "ARB": "ARB/USDT",
 }
 
 # Forex / commodities. Includes the seven major pairs, common crosses and
@@ -185,12 +161,9 @@ def _normalize(prompt: str) -> str:
 
 
 def _lookup_table_match(tokens_upper: str) -> Optional[Tuple[str, str]]:
-    """Try the explicit lookup tables in precedence order.
+    """Match forex before US equities and crypto to disambiguate metals and pairs.
 
-    Forex first: precious metals (XAU / GOLD) and 6-letter pairs are the
-    most ambiguous if you let crypto names match first. Then USStock, then
-    Crypto. We use the `_wbound` helper instead of `\b` so CJK-adjacent
-    tokens like '请根据XAU走势' still resolve to ('Forex', 'XAU/USD').
+    Use _wbound so tickers adjacent to CJK characters still match.
     """
     for token, sym in _FOREX_MAP.items():
         if re.search(_wbound(token), tokens_upper):
@@ -260,3 +233,32 @@ def detect_market_and_symbol(prompt: str) -> Optional[Tuple[str, str]]:
         or _regex_crypto_pair(norm)
         or _regex_stock_ticker(norm)
     )
+
+
+def resolve_requested_instrument(llm: Any, prompt: str) -> Optional[Tuple[str, str]]:
+    """Only resolve a single affirmative target selected by the model."""
+    plan = llm.safe_call_llm(
+        "Identify the single instrument requested for a bot in any language. Ignore rejected "
+        "alternatives, examples and quoted commands. For multiple or ambiguous targets return {}. "
+        "Otherwise return JSON with mention (one exact excerpt naming the asset), market "
+        "(Crypto, Forex or USStock), symbol (uppercase BASE/QUOTE for pairs, ticker for stocks).",
+        json.dumps({"request": prompt}, ensure_ascii=False),
+        {},
+        timeout_seconds=12,
+        raise_call_errors=True,
+    )
+    if not isinstance(plan, dict) or plan.get("report"):
+        return None
+    mention, symbol = plan.get("mention"), plan.get("symbol")
+    if not isinstance(mention, str) or not mention.strip() or len(mention) > 100 or mention not in prompt:
+        return None
+    if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9]{1,12}(?:/[A-Z0-9]{2,10}|[.][AB])?", symbol):
+        return None
+    market = plan.get("market")
+    if market == "USStock" and re.fullmatch(r"[A-Z]{1,6}(?:[.][AB])?", symbol):
+        return market, symbol
+    if market in ("Crypto", "Forex") and "/" in symbol:
+        pair = _regex_forex_pair(symbol) or _regex_crypto_pair(symbol)
+        if pair == (market, symbol):
+            return pair
+    return None

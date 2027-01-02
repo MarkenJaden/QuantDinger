@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Optional
 
 import pandas as pd
@@ -71,30 +72,33 @@ def equity_data_market(market: str, product=None, api_family: str = "") -> str:
 def equity_bar_session_date(value, market: str):
     stamp = pd.Timestamp(value)
     stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
-    return (stamp.tz_convert("Asia/Hong_Kong") if market == "HKStock" else stamp).date()
+    zone = {"HKStock": "Asia/Hong_Kong", "CNStock": "Asia/Shanghai", "AStock": "Asia/Shanghai"}.get(market)
+    return (stamp.tz_convert(zone) if zone else stamp).date()
 
 
 def equity_daily_bar_cutoff(market: str, now: Optional[datetime] = None) -> pd.Timestamp:
     """Include provider daily labels only through the last completed session."""
     session = latest_completed_session(market, now, data_delay_minutes=15)
     day = pd.Timestamp(session).tz_localize(None)
-    if market == "HKStock":
-        day = day.tz_localize("Asia/Hong_Kong").tz_convert("UTC").tz_localize(None)
+    if market in {"HKStock", "CNStock", "AStock"}:
+        day = day.tz_localize("Asia/Shanghai").tz_convert("UTC").tz_localize(None)
     return day + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
 
 
 def _equity_week_sessions(market: str, label):
     day = pd.Timestamp(label).tz_localize(None).normalize()
     monday = day - pd.Timedelta(days=day.weekday())
-    return _calendar(market).sessions_in_range(monday, monday + pd.Timedelta(days=6))
+    # All supported stock exchanges trade Monday through Friday.
+    return _calendar(market).sessions_in_range(monday, monday + pd.Timedelta(days=4))
 
 
 def equity_weekly_bar_cutoff(market: str, now: Optional[datetime] = None) -> pd.Timestamp:
     current = _utc(now)
     session = latest_completed_session(market, current, data_delay_minutes=15)
     sessions = _equity_week_sessions(market, session)
-    if _python_utc(_calendar(market).session_close(sessions[-1])) + timedelta(minutes=15) > current:
-        sessions = _equity_week_sessions(market, session - timedelta(days=7))
+    calendar = _calendar(market)
+    if _python_utc(calendar.session_close(sessions[-1])) + timedelta(minutes=15) > current:
+        sessions = _equity_week_sessions(market, calendar.previous_session(sessions[0]))
     label = pd.Timestamp(sessions[-1]).tz_localize(None).normalize()
     if market == "HKStock":
         label = label.tz_localize("Asia/Hong_Kong").tz_convert("UTC").tz_localize(None)
@@ -135,6 +139,16 @@ def equity_intraday_bar_open(market: str, seconds: int, now: Optional[datetime] 
     raise MarketScheduleError("portfolio.noCompletedMarketSession")
 
 
+@lru_cache(maxsize=16384)
+def _daily_close_ready_at(calendar, market: str, label: int):
+    """Share the session boundary across symbols, never the current open/closed decision."""
+    stamp = pd.Timestamp(label, unit="ms" if label > 10_000_000_000 else "s", tz="UTC")
+    day = pd.Timestamp(equity_bar_session_date(stamp, market))
+    if not calendar.is_session(day):
+        return None
+    return _python_utc(calendar.session_close(day)) + timedelta(minutes=15)
+
+
 def filter_closed_equity_klines(rows, timeframe: str, market: str, now: Optional[datetime] = None):
     """Use exchange sessions, not label plus 24 hours, to confirm equity bars."""
     from app.data_sources.base import timeframe_seconds
@@ -143,6 +157,11 @@ def filter_closed_equity_klines(rows, timeframe: str, market: str, now: Optional
     calendar = _calendar(market)
     accepted = {}
     for row in rows or []:
+        if 86400 <= seconds < 604800:
+            closes = _daily_close_ready_at(calendar, market, int(row["time"]))
+            if closes is not None and closes <= current:
+                accepted[row["time"]] = row
+            continue
         stamp = pd.Timestamp(int(row["time"]), unit="ms" if int(row["time"]) > 10_000_000_000 else "s", tz="UTC")
         day = pd.Timestamp(equity_bar_session_date(stamp, market))
         if seconds >= 604800:
@@ -150,10 +169,6 @@ def filter_closed_equity_klines(rows, timeframe: str, market: str, now: Optional
             if not len(sessions):
                 continue
             closes = _python_utc(calendar.session_close(sessions[-1])) + timedelta(minutes=15)
-        elif seconds >= 86400:
-            if not calendar.is_session(day):
-                continue
-            closes = _python_utc(calendar.session_close(day)) + timedelta(minutes=15)
         else:
             if not calendar.is_session(day):
                 continue
@@ -216,7 +231,8 @@ def resample_equity_klines(rows, market: str, source_seconds: int, target_second
     return merged
 
 
-def equity_daily_execution_session(market: str, regular_only: bool = True, now: Optional[datetime] = None) -> Optional[datetime]:
+def equity_daily_execution_session(market: str, regular_only: bool = True, now: Optional[datetime] = None,
+                                   *, opening_delay_minutes: int = 5) -> Optional[datetime]:
     """Use the next regular open for brokers, or completed reference data for venues."""
     current = _utc(now)
     if not regular_only:
@@ -225,7 +241,7 @@ def equity_daily_execution_session(market: str, regular_only: bool = True, now: 
     today = pd.Timestamp(pd.Timestamp(current).tz_convert(calendar.tz).date())
     if not calendar.is_session(today):
         return None
-    opens = _python_utc(calendar.session_open(today)) + timedelta(minutes=5)
+    opens = _python_utc(calendar.session_open(today)) + timedelta(minutes=opening_delay_minutes)
     closes = _python_utc(calendar.session_close(today))
     if not opens <= current < closes:
         return None
@@ -255,6 +271,23 @@ def is_equity_market_open(market: str, now: Optional[datetime] = None) -> bool:
     if pd.notna(break_start) and _python_utc(break_start) <= current < _python_utc(break_end):
         return False
     return True
+
+
+def valid_us_portfolio_mark(observed: float, now: Optional[datetime] = None) -> bool:
+    """Accept delayed intraday data or the last session close, including early closes."""
+    current = _utc(now)
+    if not observed or observed > current.timestamp() + 5:
+        return False
+    calendar = _calendar("USStock")
+    session = calendar.date_to_session(current.astimezone(calendar.tz).date(), direction="previous")
+    if current < _python_utc(calendar.session_open(session)):
+        session = calendar.previous_session(session)
+    start = _python_utc(calendar.session_open(session))
+    end = _python_utc(calendar.session_close(session))
+    stamp = datetime.fromtimestamp(observed, timezone.utc)
+    # Some providers stamp the closing auction a few seconds after the bell.
+    delay = timedelta(minutes=20) if current < end else timedelta(minutes=1)
+    return max(start, min(current, end) - delay) <= stamp <= end + timedelta(seconds=30)
 
 
 def is_equity_bar_close(market: str, closed_at: datetime) -> bool:
@@ -323,11 +356,14 @@ def next_rebalance_run(
                 candidate += timedelta(days=1)
         return candidate.replace(tzinfo=None)
 
+    # Use the available sessions directly. A fixed lookahead can exceed the
+    # published calendar even when the very next session is known.
     calendar = _calendar(market)
-    sessions = calendar.sessions_in_range(
-        pd.Timestamp(current.date()),
-        pd.Timestamp((current + timedelta(days=360)).date()),
-    )
+    available = calendar.sessions
+    start = pd.Timestamp(current.date())
+    if start < available[0]:
+        raise MarketScheduleError("portfolio.marketCalendarUnavailable")
+    sessions = available[available.searchsorted(start):]
     delay = timedelta(minutes=max(0, int(data_delay_minutes)))
     for index, session in enumerate(sessions):
         run_at = _python_utc(calendar.session_close(session)) + delay
@@ -342,22 +378,41 @@ def _is_period_end(sessions, index: int, frequency: str) -> bool:
         return True
     current = sessions[index]
     if index + 1 >= len(sessions):
-        return False
+        # A truncated calendar alone never proves the end of a period.
+        if frequency == "weekly":
+            return current.weekday() == 4
+        return current.month != (current + pd.offsets.BDay(1)).month
     following = sessions[index + 1]
     if frequency == "weekly":
-        return current.isocalendar().week != following.isocalendar().week or current.year != following.year
+        return current.isocalendar()[:2] != following.isocalendar()[:2]
     return current.month != following.month or current.year != following.year
 
 
 def _calendar(market: str):
-    try:
-        import exchange_calendars as exchange_calendars
-    except ImportError as exc:
-        raise MarketScheduleError("portfolio.marketCalendarUnavailable") from exc
     code = CALENDAR_BY_MARKET.get(str(market or "").strip())
     if not code:
         raise MarketScheduleError("portfolio.marketCalendarUnsupported")
-    return exchange_calendars.get_calendar(code)
+    try:
+        if code == "XSHG":
+            from app.services.shanghai_calendar import shanghai_calendar
+
+            return shanghai_calendar()
+        return _rolling_calendar(code, datetime.now(timezone.utc).year)
+    except ImportError as exc:
+        raise MarketScheduleError("portfolio.marketCalendarUnavailable") from exc
+
+
+@lru_cache(maxsize=4)
+def _rolling_calendar(code: str, year: int):
+    import exchange_calendars
+
+    # The library's implicit end date is frozen when the process imports it.
+    end = pd.Timestamp(year=year + 1, month=12, day=31)
+    if code == "XHKG":
+        from exchange_calendars.exchange_calendar_xhkg import XHKGExchangeCalendar
+
+        end = min(end, XHKGExchangeCalendar.bound_max())
+    return exchange_calendars.get_calendar(code, end=end)
 
 
 def _is_continuous_market(market: str) -> bool:

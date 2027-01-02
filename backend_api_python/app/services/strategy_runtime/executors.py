@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
+
+from app.utils.flags import parse_flag
 
 
 EXECUTOR_TYPES = ("grid", "dca", "martingale", "layered_martingale")
@@ -58,16 +61,6 @@ def _int(value: Any, default: int = 0) -> int:
         return int(default)
 
 
-def _bool(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _ratio(value: Any, default: float = 0.0) -> float:
     out = _float(value, default)
     if abs(out) > 1:
@@ -90,11 +83,11 @@ def _trailing_take_profit_config(
         if "trailing_callback_pct" in cfg
         else cfg.get("trailingCallbackPct")
     )
-    enabled = _bool(
+    enabled = parse_flag(
         cfg.get("trailing_take_profit_enabled")
         if "trailing_take_profit_enabled" in cfg
         else cfg.get("trailingTakeProfitEnabled"),
-        True,
+        default=True,
     )
     activation = max(
         0.0,
@@ -150,11 +143,11 @@ def _equity_risk_config(
             if "hard_stop_pct" in cfg
             else cfg.get("hardStopPct")
         )
-    enabled = _bool(
+    enabled = parse_flag(
         cfg.get("equity_trailing_enabled")
         if "equity_trailing_enabled" in cfg
         else cfg.get("equityTrailingEnabled"),
-        True,
+        default=True,
     )
     activation = max(
         0.0,
@@ -407,13 +400,16 @@ def normalize_executor_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         raw["timeframe"] = "1H"
     if side == "neutral" and market_type == "spot":
         raise ValueError("NEUTRAL_GRID_REQUIRES_SWAP")
-    leverage = 1 if executor_type == "dca" else max(1, _int(raw.get("leverage"), 1))
+    if market_type == "spot" and executor_type in {"martingale", "layered_martingale"}:
+        side = "long"
+    leverage = 1 if market_type == "spot" and executor_type != "grid" else max(1, _int(raw.get("leverage"), 1))
     execution_mode = str(raw.get("execution_mode") or raw.get("executionMode") or "signal").strip().lower()
     if execution_mode not in ("signal", "live"):
         execution_mode = "signal"
     return {
         **raw,
         "executor_type": executor_type,
+        "dynamic_anchor": parse_flag(raw.get("dynamic_anchor")),
         "symbol": symbol,
         "side": side,
         "market_type": market_type,
@@ -531,26 +527,26 @@ def executor_templates() -> Dict[str, Any]:
                     "entry_price": 1,
                     "layer_count": 5,
                     "orders_per_layer": 3,
-                    "base_order_size": 1,
-                    "volume_multiplier": 1.8,
-                    "intra_spacing_1_pct": 0.005,
-                    "intra_spacing_2_pct": 0.008,
-                    "inter_spacing_1_pct": 0.012,
-                    "inter_spacing_2_pct": 0.015,
-                    "inter_spacing_3_pct": 0.018,
-                    "inter_spacing_4_pct": 0.022,
+                    "first_order_amount": 100,
+                    "volume_multiplier": 2.0,
+                    "intra_spacing_1_pct": 0.02,
+                    "intra_spacing_2_pct": 0.03,
+                    "inter_spacing_1_pct": 0.03,
+                    "inter_spacing_2_pct": 0.04,
+                    "inter_spacing_3_pct": 0.05,
+                    "inter_spacing_4_pct": 0.06,
                     "take_profit_pct": 0.006,
                     "trailing_take_profit_enabled": True,
-                    "trailing_activation_pct": 0.006,
-                    "trailing_callback_pct": 0.002,
-                    "hard_stop_pct": 0.12,
-                    "equity_take_profit_pct": 0.10,
+                    "trailing_activation_pct": 0.02,
+                    "trailing_callback_pct": 0.006,
+                    "hard_stop_pct": 0.0,
+                    "equity_take_profit_pct": 0.20,
                     "equity_stop_loss_pct": 0.06,
                     "equity_trailing_enabled": True,
-                    "equity_trailing_activation_pct": 0.05,
+                    "equity_trailing_activation_pct": 0.10,
                     "equity_trailing_callback_pct": 0.03,
                     "max_entry_drift_pct": 0.03,
-                    "restart_after_stop": False,
+                    "restart_after_stop": True,
                     "final_level_uses_remaining_budget": True,
                 },
             },
@@ -567,7 +563,7 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
         exchange_config = {}
     if cfg["execution_mode"] == "live" and not exchange_config.get("credential_id"):
         raise ValueError("LIVE_EXECUTOR_CREDENTIAL_REQUIRED")
-    for field in (
+    for key in (
         "equity_take_profit_pct",
         "equity_stop_loss_pct",
         "equity_trailing_activation_pct",
@@ -577,8 +573,8 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
         "trailing_activation_pct",
         "trailing_callback_pct",
     ):
-        if field in cfg:
-            raw_percentage = _float(cfg.get(field), -1.0)
+        if key in cfg:
+            raw_percentage = _float(cfg.get(key), -1.0)
             if raw_percentage < 0 or raw_percentage > 100:
                 raise ValueError("RISK_PERCENTAGE_OUT_OF_RANGE")
     preview = preview_executor(cfg)
@@ -601,6 +597,11 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
         else cfg.get("investment_amount")
     )
     initial_capital = _float(raw_initial_capital, 1000.0)
+    if kind == "layered_martingale" and "first_order_amount" in preview["config"]:
+        planned = preview["config"]["planned_capital"]
+        if raw_initial_capital is not None and _float(raw_initial_capital) < planned:
+            raise ValueError("INITIAL_CAPITAL_OUT_OF_RANGE")
+        initial_capital = planned
     if not MIN_INITIAL_CAPITAL <= initial_capital <= MAX_INITIAL_CAPITAL:
         raise ValueError("INITIAL_CAPITAL_OUT_OF_RANGE")
     trade_direction = "long" if cfg["market_type"] == "spot" else cfg["side"]
@@ -620,7 +621,7 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
         for field in ratio_fields
     ):
         raise ValueError("RISK_PERCENTAGE_OUT_OF_RANGE")
-    executor_config["dynamic_anchor"] = bool(cfg.get("dynamic_anchor"))
+    executor_config["dynamic_anchor"] = cfg["dynamic_anchor"]
     if cfg["market_type"] == "spot":
         executor_config["side"] = "long"
     leverage_enabled = cfg["market_type"] == "swap" and cfg["leverage"] > 1
@@ -650,14 +651,14 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
     # executor_config.  The generated Strategy V2 runtime reads the nested
     # contract, while the dedicated live resting-grid engine consumes the root
     # values on every price tick.
-    for field in (
+    for key in (
         "equity_take_profit_pct",
         "equity_stop_loss_pct",
         "equity_trailing_enabled",
         "equity_trailing_activation_pct",
         "equity_trailing_callback_pct",
     ):
-        trading_config[field] = executor_config.get(field)
+        trading_config[key] = executor_config.get(key)
     if kind == "grid":
         grid_count = max(2, int(executor_config.get("grid_count") or 2))
         total_amount = max(0.0, float(executor_config.get("total_amount_quote") or 0.0))
@@ -690,7 +691,7 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
                     executor_config.get("min_spread_between_orders") or 0.0
                 ),
                 "orderFrequency": int(executor_config.get("order_frequency") or 0),
-                "dynamicAnchor": bool(executor_config.get("dynamic_anchor")),
+                "dynamicAnchor": executor_config["dynamic_anchor"],
             },
         })
     generated_code = _executor_code(
@@ -765,9 +766,7 @@ def build_executor_strategy_payload(payload: Dict[str, Any], *, user_id: int) ->
                 "stop_loss_pct": float(
                     executor_config.get("equity_stop_loss_pct") or 0.0
                 ),
-                "trailing_enabled": bool(
-                    executor_config.get("equity_trailing_enabled")
-                ),
+                "trailing_enabled": parse_flag(executor_config.get("equity_trailing_enabled")),
                 "trailing_activation_pct": float(
                     executor_config.get("equity_trailing_activation_pct") or 0.0
                 ),
@@ -795,7 +794,7 @@ def _preview_grid(cfg: Dict[str, Any]) -> ExecutorPreview:
     if start <= 0 or end <= 0 or start == end:
         warnings.append("invalid_price_bounds")
     low, high = sorted([start, end])
-    dynamic_anchor = bool(cfg.get("dynamic_anchor"))
+    dynamic_anchor = cfg["dynamic_anchor"]
     reference = 1.0 if dynamic_anchor and low < 1.0 < high else (low + high) / 2.0
     levels: List[ExecutorLevel] = []
 
@@ -966,11 +965,11 @@ def _preview_dca(cfg: Dict[str, Any]) -> ExecutorPreview:
             ),
         ),
     )
-    price_filter_enabled = _bool(
+    price_filter_enabled = parse_flag(
         cfg.get("dca_price_filter_enabled")
         if "dca_price_filter_enabled" in cfg
         else cfg.get("dcaPriceFilterEnabled"),
-        False,
+        default=False,
     )
     max_adverse_price_pct = max(
         0.0,
@@ -983,7 +982,7 @@ def _preview_dca(cfg: Dict[str, Any]) -> ExecutorPreview:
     )
     take_profit = max(
         0.0,
-        _ratio(cfg.get("take_profit_pct") or cfg.get("takeProfitPct"), 0.006),
+        _ratio(cfg.get("take_profit_pct", cfg.get("takeProfitPct")), 0.006),
     )
     trailing = _trailing_take_profit_config(cfg, default_activation=take_profit)
     equity_risk = _equity_risk_config(cfg)
@@ -995,7 +994,7 @@ def _preview_dca(cfg: Dict[str, Any]) -> ExecutorPreview:
     warnings: List[str] = []
     if total_budget_pct <= 0:
         warnings.append("missing_dca_budget")
-    if price_filter_enabled and entry <= 0 and not bool(cfg.get("dynamic_anchor")):
+    if price_filter_enabled and entry <= 0 and not cfg["dynamic_anchor"]:
         warnings.append("missing_entry_price")
     if trailing["trailing_take_profit_enabled"] and (
         trailing["trailing_activation_pct"] <= 0
@@ -1056,9 +1055,15 @@ def _preview_layered_martingale(cfg: Dict[str, Any]) -> ExecutorPreview:
     entry = _float(cfg.get("entry_price") or cfg.get("entryPrice"), 0.0)
     layer_count = max(1, _int(cfg.get("layer_count") or cfg.get("layerCount"), 5))
     orders_per_layer = max(1, _int(cfg.get("orders_per_layer") or cfg.get("ordersPerLayer"), 3))
-    base = max(0.0, _float(cfg.get("base_order_size") or cfg.get("baseOrderSize"), 0.0))
+    # Existing saved configurations still use relative weights.
+    fixed = "first_order_amount" in cfg or "firstOrderAmount" in cfg
+    raw_base = (cfg.get("first_order_amount", cfg.get("firstOrderAmount")) if fixed
+                else cfg.get("base_order_size") or cfg.get("baseOrderSize"))
+    base = max(0.0, _float(raw_base))
+    if fixed and (not math.isfinite(base) or base < 0.01):
+        base = 0.0
     volume_mult = max(1.0, _float(cfg.get("volume_multiplier") or cfg.get("volumeMultiplier"), 1.8))
-    take_profit = max(0.0, _ratio(cfg.get("take_profit_pct") or cfg.get("takeProfitPct"), 0.006))
+    take_profit = max(0.0, _ratio(cfg.get("take_profit_pct", cfg.get("takeProfitPct")), 0.006))
     trailing = _trailing_take_profit_config(cfg, default_activation=take_profit)
     equity_risk = _equity_risk_config(cfg)
     hard_stop = max(0.0, _ratio(cfg.get("hard_stop_pct") or cfg.get("hardStopPct"), 0.0))
@@ -1155,7 +1160,8 @@ def _preview_layered_martingale(cfg: Dict[str, Any]) -> ExecutorPreview:
         "entry_price": entry,
         "layer_count": layer_count,
         "orders_per_layer": orders_per_layer,
-        "base_order_size": base,
+        **({"first_order_amount": base, "planned_capital": round(cumulative_quote, 8)}
+           if fixed else {"base_order_size": base}),
         "volume_multiplier": volume_mult,
         "intra_spacings": intra_spacings,
         "inter_spacings": inter_spacings,
@@ -1164,11 +1170,11 @@ def _preview_layered_martingale(cfg: Dict[str, Any]) -> ExecutorPreview:
         "hard_stop_pct": hard_stop,
         **equity_risk,
         "max_entry_drift_pct": max_entry_drift,
-        "restart_after_stop": _bool(
+        "restart_after_stop": parse_flag(
             cfg.get("restart_after_stop")
             if "restart_after_stop" in cfg
             else cfg.get("restartAfterStop"),
-            False,
+            default=False,
         ),
         "final_level_uses_remaining_budget": True,
         "cycle_capital_fraction": 1.0,
@@ -1197,7 +1203,7 @@ def _preview_layered_dca(cfg: Dict[str, Any], kind: str) -> ExecutorPreview:
     deviation = max(0.0, _ratio(cfg.get("price_deviation_pct") or cfg.get("priceDeviationPct"), 0.01))
     step_mult = max(1.0, _float(cfg.get("step_multiplier") or cfg.get("stepMultiplier"), 1.0))
     volume_mult = max(1.0, _float(cfg.get("volume_multiplier") or cfg.get("volumeMultiplier"), 1.0))
-    take_profit = max(0.0, _ratio(cfg.get("take_profit_pct") or cfg.get("takeProfitPct"), 0.005))
+    take_profit = max(0.0, _ratio(cfg.get("take_profit_pct", cfg.get("takeProfitPct")), 0.005))
     trailing = _trailing_take_profit_config(cfg, default_activation=take_profit)
     equity_risk = _equity_risk_config(cfg)
     max_entry_drift = max(0.0, _ratio(cfg.get("max_entry_drift_pct") or cfg.get("maxEntryDriftPct"), 0.03))
@@ -1264,11 +1270,11 @@ def _preview_layered_dca(cfg: Dict[str, Any], kind: str) -> ExecutorPreview:
         "hard_stop_pct": max(0.0, _ratio(cfg.get("hard_stop_pct") or cfg.get("hardStopPct"), 0.0)),
         **equity_risk,
         "max_entry_drift_pct": max_entry_drift,
-        "restart_after_stop": _bool(
+        "restart_after_stop": parse_flag(
             cfg.get("restart_after_stop")
             if "restart_after_stop" in cfg
             else cfg.get("restartAfterStop"),
-            False,
+            default=False,
         ),
         "final_level_uses_remaining_budget": True,
         "cycle_capital_fraction": 1.0,

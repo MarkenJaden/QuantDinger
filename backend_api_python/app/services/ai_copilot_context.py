@@ -22,6 +22,9 @@ SERVER_OWNED_CONTEXT_KEYS = {
     "referenced_report",
     "_routing_history",
     "_routing_target",
+    "_routing_reports",
+    "_snapshot_attempted",
+    "_prepared_targets",
     "agent_intent",
     "research_context",
     "intelligence_context",
@@ -51,9 +54,9 @@ def sanitize_client_context(context: dict | None) -> dict:
 
 
 def _terms(text: str) -> set[str]:
-    latin = re.findall(r"[a-zA-Z][a-zA-Z0-9_./-]{1,}", text.lower())
+    words = re.findall(r"[^\W\d_][\w./-]+", text.casefold())
     cjk = re.findall(r"[\u3400-\u9fff]{2,6}", text)
-    return set(latin + cjk)
+    return set(words + cjk)
 
 
 def select_relevant_memories(memories: list[dict], message: str, context: dict, limit: int = 5) -> list[dict]:
@@ -70,8 +73,7 @@ def select_relevant_memories(memories: list[dict], message: str, context: dict, 
         overlap = len(query_terms & _terms(text))
         category = str(memory.get("category") or "")
         constraint_bonus = 3 if category in {"constraint", "risk", "preference"} else 0
-        marker_bonus = 2 if re.search(r"不要|必须|偏好|avoid|must|prefer|risk", text, re.I) else 0
-        scored.append((overlap * 10 + constraint_bonus + marker_bonus, -index, memory))
+        scored.append((overlap * 10 + constraint_bonus, -index, memory))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     relevant = [item[2] for item in scored if item[0] > 0]
     if len(relevant) < limit:
@@ -83,16 +85,6 @@ def select_relevant_memories(memories: list[dict], message: str, context: dict, 
 def _compact(value: Any, limit: int = 320) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     return text[:limit]
-
-
-def _stable_constraints(text: str) -> list[str]:
-    out: list[str] = []
-    for sentence in re.split(r"[。！？!?;；\n]+", text):
-        if re.search(r"不要|不能|必须|偏好|只做|不做|avoid|must|prefer|never|only", sentence, re.I):
-            compact = _compact(sentence, 240)
-            if compact and compact not in out:
-                out.append(compact)
-    return out[-8:]
 
 
 def merge_session_summary(
@@ -111,7 +103,6 @@ def merge_session_summary(
     current = _compact(current_message, 420)
     if current:
         user_texts.append(current)
-    combined = "\n".join(user_texts[-8:])
 
     target = dict(previous.get("selected_target") or {})
     if context.get("market"):
@@ -119,20 +110,15 @@ def merge_session_summary(
     if context.get("symbol"):
         target["symbol"] = str(context.get("symbol"))[:64]
 
-    timeframe = str(previous.get("timeframe") or "")
-    matches = re.findall(
-        r"(?<![a-z0-9])(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d|1w)(?![a-z0-9])|"
-        r"(日线|周线|\d+\s*(?:分钟|小时|天|周))",
-        combined,
-        re.I,
-    )
-    if matches:
-        timeframe = next((part for part in matches[-1] if part), timeframe)
-
+    plan = context.get("agent_intent") or {}
+    fields = plan.get("entities") or {}
+    periods = fields.get("analysis_timeframes") or fields.get("timeframes") or []
+    timeframe = ", ".join(periods) if periods else previous.get("timeframe", "")
     constraints = list(previous.get("stable_constraints") or [])
-    for item in _stable_constraints(combined):
-        if item not in constraints:
-            constraints.append(item)
+    candidate = plan.get("memory_candidate") or {}
+    excerpt = candidate.get("content")
+    if candidate.get("category") == "constraint" and excerpt and excerpt not in constraints:
+        constraints.append(excerpt)
 
     request_summaries = list(previous.get("recent_requests") or [])
     # Keep intent-bearing requests, but strip price-like numeric claims that age badly.
@@ -158,8 +144,14 @@ def merge_session_summary(
 def compact_report_context(report_message: dict | None) -> dict:
     if not report_message:
         return {}
-    report = report_message.get("report") or {}
-    target = report_message.get("report_target") or {}
+    from app.services.ai_report_context import as_object, compact_v1_report, report_artifact
+    current = compact_v1_report(report_message)
+    if current is not None:
+        return current
+    report = report_artifact(report_message)
+    if not report:
+        return {}
+    target = as_object(report_message.get("report_target") or report_message.get("report_target_json"))
     market_data = report.get("market_data") or {}
     plan = report.get("trading_plan") or {}
     compact = {

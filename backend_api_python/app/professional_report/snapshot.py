@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from app.research.equity_context import COMPANY_SIGNALS, card
 from app.research.fundamentals import METRIC_UNITS, finite_number, normalize_fundamentals
 
 
@@ -250,6 +251,9 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             price.get(key),
             category="market",
             source=price_source,
+            as_of=price.get("timestamp") or price.get("as_of"),
+            quality_flags=(["stale"] if price.get("stale") else
+                           ["missing"] if "timestamp" in price and not price["timestamp"] else []),
             unit=unit,
             currency=collector.currency if unit == "price" else None,
             required=key == "price",
@@ -283,7 +287,47 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     fundamental = normalize_fundamentals(payload.get("fundamental"))
     company = payload.get("company") or {}
-    if collector.market == "CNStock":
+    if payload.get("research_evidence"):
+        for fact in (payload.get("annual_revenue") or {}).get("points", []):
+            collector.add(
+                "annual_revenue." + fact["period_end"], fact["value"], category="fundamental",
+                source="sec_edgar", source_url=fact["source_url"], as_of=fact["filed"],
+                period_start=fact["period_start"], period_end=fact["period_end"],
+                unit=fact["unit"], currency=fact["unit"],
+            )
+        sources = payload["research_evidence"].get("sources", {})
+        for period in (payload.get("financial_periods") or [])[:15]:
+            kind, end = period.get("period_type"), period.get("period_end")
+            if not end or kind not in ("quarterly", "annual", "interim", "ttm") or not period.get("currency"):
+                continue
+            dataset = {"eastmoney": "hk_income", "sec_edgar": "financials"}.get(period["source"], "financial_periods")
+            observed = (sources.get(dataset) or {}).get("observed_at") or collector.retrieved_at
+            collector.add(
+                f"income_comparison.{kind}.{end}", _structured_evidence_value(
+                    {**period, "publication_time_known": bool(period.get("filed"))}),
+                category="fundamental", source=period["source"], source_url=period.get("source_url"),
+                as_of=period.get("filed") or observed, period_start=period.get("period_start"), period_end=end,
+                unit="income_comparison", currency=period["currency"],
+            )
+        for item in payload.get("macro_series", []):
+            collector.add("macro.bls." + item["series"], item["value"], category="macro",
+                          source="bls", source_url=item["source_url"], unit=item["unit"],
+                          period_start=item["period"] + "-01",
+                          as_of=(sources.get("us_macro") or {}).get("observed_at"))
+            if item.get("previous_period") or item.get("year_ago_period"):
+                collector.add("macro.change." + item["series"], _structured_evidence_value(item),
+                              category="macro", source="bls", source_url=item["source_url"],
+                              unit="series_change", period_start=item["period"] + "-01",
+                              as_of=(sources.get("us_macro") or {}).get("observed_at"))
+        for field in ("ipo_date", "founded_date", "isin", "cik"):
+            collector.add("company." + field, company.get(field), category="fundamental",
+                          source="eastmoney" if collector.market == "HKStock" else "sec_edgar",
+                          source_url=company.get("source_url"))
+        for i, item in enumerate(payload.get("sec_filings") or payload.get("hkex_announcements") or []):
+            collector.add("disclosure." + str(i), _structured_evidence_value(item), category="fundamental",
+                          source=item["source"], source_url=item["url"], unit=item["evidence_depth"],
+                          as_of=item.get("filing_date") or item.get("datetime"))
+    if collector.market == "CNStock" or payload.get("research_evidence"):
         collector.add(
             "company.name", company.get("name") or company.get("company_name"),
             category="fundamental", source=company.get("source"),
@@ -299,8 +343,12 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             key,
             value,
             category="fundamental",
-            source=metadata.get("source") or fundamental.get("source"),
-            as_of=metadata.get("as_of") or metadata.get("period_end"),
+            source=metadata.get("source") or fundamental.get("source") or (
+                "eastmoney" if payload.get("research_evidence") and collector.market == "HKStock" else None),
+            source_url=metadata.get("source_url"),
+            as_of=metadata.get("as_of") or metadata.get("period_end") or (
+                ((payload.get("research_evidence") or {}).get("sources") or {}).get("fundamental") or {}
+            ).get("observed_at"),
             period_start=metadata.get("period_start"),
             period_end=metadata.get("period_end"),
             unit=metadata.get("unit"),
@@ -314,7 +362,7 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
     statement_currency = (
         fundamental.get("financial_currency")
         or (fundamental.get("identity") or {}).get("financial_currency")
-        or collector.currency
+        or (collector.currency if collector.market not in ("HKStock", "USStock") else None)
     )
     statements = fundamental.get("financial_statements") or {}
     for period_key in ("latest_quarter", "ttm", "latest_report", "latest_annual"):
@@ -338,7 +386,9 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
                     value,
                     category="fundamental",
                     source=basis.get("source") or period.get("source") or fundamental.get("source"),
-                    as_of=field_period_end,
+                    as_of=period.get("filed") or field_period_end,
+                    source_url=period.get("source_url"),
+                    period_start=period.get("period_start") if section != "balance_sheet" else None,
                     period_end=field_period_end,
                     unit=unit,
                     currency=(basis.get("currency") or period.get("currency") or statement_currency) if unit.startswith("currency") else None,
@@ -364,6 +414,16 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
             currency=statement_currency,
         )
 
+    for dataset in COMPANY_SIGNALS:
+        items = payload.get(dataset) or []
+        for row in (items if isinstance(items, list) else [items])[:12]:
+            if not isinstance(row, dict) or not row.get("source_url"):
+                continue
+            collector.add(
+                f"{dataset}.{row.get('kind') or 'snapshot'}", _structured_evidence_value(row),
+                category="fundamental", unit="company_event", source=row.get("source"),
+                source_url=row.get("display_url") or row["source_url"], as_of=row.get("as_of") or row.get("date"),
+            )
     equity_datasets = {
         "sec_filings": ("filings.sec", "sec_edgar"),
         "analyst_expectations": ("expectations.analyst", "analyst_provider"),
@@ -397,30 +457,43 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         collector.add(
             metric,
             evidence_value,
-            category=("positioning" if payload_key == "futures_positioning" else "macro" if payload_key in {"forex_drivers", "cn_macro"} else "market" if payload_key == "futures_curve" else "fundamental"),
+            category=("positioning" if payload_key in {"futures_positioning", "options"} else "macro" if payload_key in {"forex_drivers", "cn_macro"} else "market" if payload_key == "futures_curve" else "fundamental"),
+            freshness_limit_seconds=(2700 if collector.market == "Crypto" else 432000) if payload_key == "options" else None,
             source=metadata.get("source") or metadata.get("provider") or default_source,
             source_url=metadata.get("url") or metadata.get("source_url"),
-            as_of=metadata.get("as_of") or metadata.get("published_at") or metadata.get("date"),
+            as_of=metadata.get("as_of") or metadata.get("published_at") or metadata.get("date") or metadata.get("datetime"),
             unit=metadata.get("unit") or "structured_dataset",
         )
 
     macro_payload = payload.get("macro") or {}
     hkma_macro = macro_payload.get("HKMA") if isinstance(macro_payload, Mapping) else {}
+    if hkma_macro and hkma_macro.get("previous_end_of_day") and hkma_macro.get("end_of_day"):
+        collector.add("macro.change.hibor", _structured_evidence_value(hkma_macro), category="macro",
+                      source="hkma_open_api", source_url=hkma_macro.get("source_url"), unit="series_change",
+                      as_of=hkma_macro["end_of_day"], period_start=hkma_macro["previous_end_of_day"],
+                      period_end=hkma_macro["end_of_day"])
     for metric, value in _flatten_numeric("macro", macro_payload):
+        if metric.startswith("macro.HKMA.previous_") or metric.endswith("_change_bps"):
+            continue
+        if isinstance(value, (str, bool)):
+            continue
+        metadata = macro_payload.get(metric.split(".")[1])
+        metadata = metadata if isinstance(metadata, Mapping) else {}
         metric_lower = metric.lower()
         if metric_lower.startswith("macro.fred"):
             source = "fred"
         elif metric_lower.startswith("macro.hkma"):
             source = "hkma_open_api"
         else:
-            source = "market_provider"
+            source = metadata.get("source") or "market_provider"
         collector.add(
             metric,
             value,
             category="macro",
             source=source,
             source_url=(hkma_macro or {}).get("source_url") if source == "hkma_open_api" else None,
-            as_of=(hkma_macro or {}).get("as_of") if source == "hkma_open_api" else None,
+            as_of=metadata.get("as_of") or metadata.get("end_of_day") or metadata.get("timestamp"),
+            unit="percent" if source == "hkma_open_api" and metric_lower.endswith("_pct") else None,
         )
 
     crypto_factors = payload.get("crypto_factors") or {}
@@ -461,6 +534,7 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "summary": item.get("summary"),
                 "sentiment": item.get("sentiment"),
                 "publisher": item.get("source") or item.get("publisher"),
+                **{key: item[key] for key in ("topic", "observed_window") if item.get(key)},
                 "asset_relevance": item.get("asset_relevance") or "unverified",
                 "event_kind": item.get("event_kind") or "news",
                 "evidence_depth": item.get("evidence_depth") or ("snippet" if item.get("summary") else "headline"),
@@ -514,6 +588,7 @@ def build_evidence_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
         "required_metrics": required_by_market.get(collector.market, ["quote.price", "ohlcv.latest_bar"]),
         "quality_flags": sorted(collector.quality_flags),
         "collection": {
+            **({"equity": card(payload)} if payload.get("research_evidence") else {}),
             "news": meta.get("news_collection") or {},
             "success_items": list(meta.get("success_items") or []),
             "failed_items": list(meta.get("failed_items") or []),

@@ -15,6 +15,10 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+class RiskWake(float):
+    """Resume a suspended signal step without acknowledging its bar or startup."""
+
+
 class ScheduledRuntimeHandle:
     """Thread-compatible lifecycle handle for one scheduled runtime."""
 
@@ -36,11 +40,13 @@ class ScheduledRuntimeHandle:
         self._schedule_version = 0
         self._run_lock = threading.Lock()
         self._running = False
+        self._suspended = False
         self._event_pending = False
         self._event_wake_queued = False
         self._last_event: Any = None
         self._step_condition = threading.Condition()
         self._completed_steps = 0
+        self.finished_at: float | None = None
 
     def start(self) -> None:
         if self._started:
@@ -62,6 +68,9 @@ class ScheduledRuntimeHandle:
     def is_ready(self) -> bool:
         return self._ready.is_set() and not self._done.is_set()
 
+    def has_been_ready(self) -> bool:
+        return self._ready.is_set()
+
     def wait_ready(self, timeout: float | None = None) -> bool:
         self._ready.wait(timeout)
         return self.is_ready()
@@ -70,6 +79,7 @@ class ScheduledRuntimeHandle:
         self._ready.set()
 
     def _mark_done(self) -> None:
+        self.finished_at = time.monotonic()
         self._done.set()
         with self._step_condition:
             self._step_condition.notify_all()
@@ -156,7 +166,7 @@ class CooperativeRuntimeScheduler:
             if handle is None or not handle.is_alive() or self._closed:
                 return False
             completed = handle.completed_steps()
-            target_step = completed + (2 if handle._running else 1)
+            target_step = completed + (2 if handle._running or handle._suspended else 1)
             handle._last_event = event
             handle._event_pending = True
             self._event_wake_count += 1
@@ -266,7 +276,8 @@ class CooperativeRuntimeScheduler:
                     heapq.heappop(self._queue)
                     if event_wake:
                         handle._event_wake_queued = False
-                    handle._event_pending = False
+                    if not handle._suspended:
+                        handle._event_pending = False
                     handle._running = True
                     break
 
@@ -296,11 +307,13 @@ class CooperativeRuntimeScheduler:
                     handle._mark_done()
                     self._forget(handle)
                     continue
-            handle._mark_step_complete()
-            handle._mark_ready()
             with self._condition:
+                handle._suspended = isinstance(delay, RiskWake)
+                if not handle._suspended:
+                    handle._mark_step_complete()
+                    handle._mark_ready()
                 handle._running = False
-                event_pending = handle._event_pending
+                event_pending = handle._event_pending and not handle._suspended
                 if event_pending:
                     handle._event_wake_queued = True
                 next_delay = (
@@ -315,4 +328,4 @@ class CooperativeRuntimeScheduler:
                 )
 
 
-__all__ = ["CooperativeRuntimeScheduler", "ScheduledRuntimeHandle"]
+__all__ = ["CooperativeRuntimeScheduler", "RiskWake", "ScheduledRuntimeHandle"]

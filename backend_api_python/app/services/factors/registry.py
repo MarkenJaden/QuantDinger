@@ -259,6 +259,17 @@ _FACTORS = {
         _fundamental("revenue_growth", "growth", ("revenue_growth",), "higher_is_bullish", lambda f, p: _last_value(f, "revenue_growth")),
         _fundamental("debt_to_equity", "quality", ("total_debt", "shareholder_equity"), "lower_is_bullish", lambda f, p: _ratio_last(f, "total_debt", "shareholder_equity")),
         _fundamental("free_cash_flow_yield", "cashflow", ("free_cash_flow", "market_cap"), "higher_is_bullish", lambda f, p: _ratio_last(f, "free_cash_flow", "market_cap")),
+        _fundamental("return_on_assets", "quality", ("net_income", "total_assets"), "higher_is_bullish", lambda f, p: _ratio_last(f, "net_income", "total_assets")),
+        _fundamental("gross_margin", "quality", ("gross_profit", "revenue"), "higher_is_bullish", lambda f, p: _ratio_last(f, "gross_profit", "revenue")),
+        _fundamental("operating_margin", "quality", ("operating_income", "revenue"), "higher_is_bullish", lambda f, p: _ratio_last(f, "operating_income", "revenue")),
+        _fundamental("net_margin", "quality", ("net_income", "revenue"), "higher_is_bullish", lambda f, p: _ratio_last(f, "net_income", "revenue")),
+        _fundamental("current_ratio", "quality", ("current_assets", "current_liabilities"), "neutral", lambda f, p: _ratio_last(f, "current_assets", "current_liabilities")),
+        _fundamental("cash_ratio", "quality", ("cash_and_equivalents", "current_liabilities"), "neutral", lambda f, p: _ratio_last(f, "cash_and_equivalents", "current_liabilities")),
+        _fundamental("liabilities_to_assets", "quality", ("total_liabilities", "total_assets"), "lower_is_bullish", lambda f, p: _ratio_last(f, "total_liabilities", "total_assets")),
+        _fundamental("asset_turnover", "quality", ("revenue", "total_assets"), "higher_is_bullish", lambda f, p: _ratio_last(f, "revenue", "total_assets")),
+        _fundamental("operating_cash_flow_yield", "cashflow", ("operating_cash_flow", "market_cap"), "higher_is_bullish", lambda f, p: _ratio_last(f, "operating_cash_flow", "market_cap")),
+        _fundamental("sales_yield", "valuation", ("revenue", "market_cap"), "higher_is_bullish", lambda f, p: _ratio_last(f, "revenue", "market_cap")),
+        _fundamental("earnings_per_share", "quality", ("earnings_per_share",), "neutral", lambda f, p: _last_value(f, "earnings_per_share")),
     )
 }
 
@@ -519,6 +530,34 @@ def _macd(frame: pd.DataFrame, params: Mapping[str, Any]) -> float:
     if output == "signal":
         return signal_value
     return macd_value - signal_value
+
+
+def compute_bollinger_series(frame: pd.DataFrame, params: Mapping[str, Any]) -> pd.Series:
+    """Compute causal prefix-equivalent values without rescanning every prefix."""
+    merged = {**get_factor("bollinger_bands").default_params, **dict(params)}
+    period = _period(merged)
+    multiplier = _positive_float(merged, "stddev", 2.0)
+    output = _choice(merged, "output", {"upper", "middle", "lower", "bandwidth", "position"}, "position")
+    if "close" not in frame:
+        raise FactorError("factor.missingFields")
+    values = _numeric(frame["close"])
+    window = values.rolling(period, min_periods=period)
+    middle = window.mean()
+    deviation = multiplier * window.std(ddof=0)
+    upper, lower = middle + deviation, middle - deviation
+    if output == "upper":
+        result = upper
+    elif output == "middle":
+        result = middle
+    elif output == "lower":
+        result = lower
+    elif output == "bandwidth":
+        result = (upper - lower) / middle.replace(0, np.nan)
+    else:
+        width = upper - lower
+        result = ((values - lower) / width.where(width > 0)).where(width != 0, 0.5)
+    # Scalar factors ignore invalid closes and retain the last valid window.
+    return result.reindex(frame.index, method="ffill").replace([np.inf, -np.inf], np.nan)
 
 
 def _bollinger(frame: pd.DataFrame, params: Mapping[str, Any]) -> float:

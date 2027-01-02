@@ -280,6 +280,8 @@ def reset_user_password():
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Missing user_id', 'data': None}), 400
         
+        if not isinstance(new_password, str) or len(new_password) > 1024:
+            return jsonify({'code': 0, 'msg': 'Invalid password', 'data': None}), 400
         if len(new_password) < 6:
             return jsonify({'code': 0, 'msg': 'Password must be at least 6 characters', 'data': None}), 400
         
@@ -292,8 +294,8 @@ def reset_user_password():
     except ValueError as e:
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 400
     except Exception as e:
-        logger.error(f"reset_user_password failed: {e}")
-        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+        logger.error("reset_user_password failed (%s)", type(e).__name__)
+        return jsonify({'code': 0, 'msg': 'Password reset failed', 'data': None}), 500
 
 
 @user_blp.route('/roles', methods=['GET'])
@@ -417,6 +419,13 @@ def set_user_vip():
 
 
 @user_blp.route('/credits-log', methods=['GET'])
+@user_blp.doc(parameters=[
+    {'in': 'query', 'name': 'user_id', 'required': True, 'schema': {'type': 'integer', 'minimum': 1}},
+    {'in': 'query', 'name': 'view', 'schema': {'type': 'string', 'enum': ['raw', 'spending'], 'default': 'raw'},
+     'description': 'Spending lists paid usage and purchases, consolidating AI reservations before pagination.'},
+    {'in': 'query', 'name': 'page', 'schema': {'type': 'integer', 'minimum': 1, 'default': 1}},
+    {'in': 'query', 'name': 'page_size', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 20}},
+])
 @login_required
 @admin_required
 def get_user_credits_log():
@@ -432,19 +441,24 @@ def get_user_credits_log():
         from app.services.billing_service import get_billing_service
         
         user_id = request.args.get('user_id', type=int)
-        if not user_id:
-            return jsonify({'code': 0, 'msg': 'Missing user_id', 'data': None}), 400
-        
-        page = request.args.get('page', 1, type=int)
-        page_size = request.args.get('page_size', 20, type=int)
-        page_size = min(100, max(1, page_size))
-        
-        result = get_billing_service().get_credits_log(user_id, page, page_size)
-        
+        if not user_id or user_id < 1:
+            return jsonify({'code': 0, 'msg': 'invalid_user_id', 'data': None}), 400
+        view = request.args.get('view', 'raw')
+        if view not in ('raw', 'spending'):
+            return jsonify({'code': 0, 'msg': 'invalid_credits_view', 'data': None}), 400
+        page = max(1, request.args.get('page', 1, type=int))
+        page_size = min(100, max(1, request.args.get('page_size', 20, type=int)))
+        if view == 'spending':
+            from app.services.ai_credit_statement import credit_statement
+            result = credit_statement(user_id, page, page_size, spending_only=True)
+            result['view'] = view
+        else:
+            result = get_billing_service().get_credits_log(user_id, page, page_size)
+
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
-    except Exception as e:
-        logger.error(f"get_user_credits_log failed: {e}")
-        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+    except Exception:
+        logger.exception('get_user_credits_log failed')
+        return jsonify({'code': 0, 'msg': 'credits_log_unavailable', 'data': None}), 500
 
 
 # Self-service endpoints (accessible by any logged-in user)
@@ -653,6 +667,12 @@ def disable_mfa():
 
 
 @user_blp.route('/my-credits-log', methods=['GET'])
+@user_blp.doc(parameters=[
+    {'in': 'query', 'name': 'view', 'schema': {'type': 'string', 'enum': ['raw', 'statement'], 'default': 'raw'},
+     'description': 'Statement consolidates complete AI reservations and refunds per call without changing the ledger.'},
+    {'in': 'query', 'name': 'page', 'schema': {'type': 'integer', 'minimum': 1, 'default': 1}},
+    {'in': 'query', 'name': 'page_size', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 20}},
+])
 @login_required
 def get_my_credits_log():
     """
@@ -673,12 +693,19 @@ def get_my_credits_log():
         page_size = request.args.get('page_size', 20, type=int)
         page_size = min(100, max(1, page_size))
         
-        result = get_billing_service().get_credits_log(user_id, page, page_size)
+        view = request.args.get('view', 'raw')
+        if view not in ('raw', 'statement'):
+            return jsonify({'code': 0, 'msg': 'invalid_credits_view', 'data': None}), 400
+        if view == 'statement':
+            from app.services.ai_credit_statement import credit_statement
+            result = credit_statement(user_id, page, page_size)
+        else:
+            result = get_billing_service().get_credits_log(user_id, max(1, page), page_size)
         
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
-    except Exception as e:
-        logger.error(f"get_my_credits_log failed: {e}")
-        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+    except Exception:
+        logger.exception('get_my_credits_log failed')
+        return jsonify({'code': 0, 'msg': 'credits_log_unavailable', 'data': None}), 500
 
 
 @user_blp.route('/my-referrals', methods=['GET'])
@@ -870,8 +897,8 @@ def change_password():
     except ValueError as e:
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 400
     except Exception as e:
-        logger.error(f"change_password failed: {e}")
-        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+        logger.error("change_password failed (%s)", type(e).__name__)
+        return jsonify({'code': 0, 'msg': 'Password change failed', 'data': None}), 500
 # ==================== System Overview (Admin) ====================
 
 def _safe_json_loads(s, default=None):
@@ -1712,24 +1739,21 @@ def admin_toggle_system_strategy():
                 svc.update_strategy_status(strategy_id, 'running')
             except Exception as exc:
                 if str(exc) == 'strategyV2.strategyLimitExceeded':
-                    return jsonify({'code': 0, 'msg': str(exc), 'data': None}), 409
+                    return jsonify({'code': 0, 'msg': 'strategyV2.strategyLimitExceeded', 'data': None}), 409
                 raise
             ok = executor.start_strategy(strategy_id)
             if not ok:
                 svc.update_strategy_status(strategy_id, 'stopped')
-                detail = getattr(executor, '_last_start_failure', '') or ''
-                msg = 'Failed to start strategy executor'
-                if detail:
-                    msg = f'{msg}: {detail}'
-                return jsonify({'code': 0, 'msg': msg, 'data': {'status': 'stopped'}}), 500
+                logger.warning('Strategy executor start failed for %s', strategy_id)
+                return jsonify({'code': 0, 'msg': 'strategyV2.startFailed', 'data': {'status': 'stopped'}}), 500
             alive, hint = executor.wait_strategy_running(strategy_id, timeout=3.0)
             if not alive:
                 svc.update_strategy_status(strategy_id, 'stopped')
-                msg = f'Strategy executor exited immediately after start: {hint}'
+                logger.warning('Strategy executor exited during start for %s', strategy_id)
                 return jsonify({
                     'code': 0,
-                    'msg': msg,
-                    'data': {'id': strategy_id, 'status': 'stopped', 'detail': hint},
+                    'msg': 'strategyV2.startFailed',
+                    'data': {'id': strategy_id, 'status': 'stopped'},
                 }), 500
             logger.info(
                 'Admin %s started strategy %s (owner user_id=%s)',
@@ -1800,14 +1824,12 @@ def admin_delete_system_strategy():
             return jsonify({'code': 0, 'msg': 'Strategy not found', 'data': None}), 404
 
         executor = get_trading_executor()
-        if str(st.get('status') or '').strip().lower() == 'running' or executor.is_running(strategy_id):
-            stop_result = executor.stop_strategy_with_policy(strategy_id, close_positions=False)
-            if str(stop_result.get('status') or '') != 'stopped':
-                return jsonify({
-                    'code': 0,
-                    'msg': 'strategyV2.stopBeforeDelete',
-                    'data': {'id': strategy_id, **stop_result},
-                }), 409
+        if st.get('status') != 'stopped' or executor.is_running(strategy_id):
+            return jsonify({
+                'code': 0,
+                'msg': 'strategyV2.stopBeforeDelete',
+                'data': {'id': strategy_id},
+            }), 409
 
         try:
             ok = svc.delete_strategy(strategy_id)
@@ -1863,6 +1885,7 @@ _ADMIN_ORDERS_CTE = """
             LOWER(COALESCE(NULLIF(o.currency, ''), 'USDT')) AS payment_method,
             o.user_id,
             o.plan,
+            o.purchase_snapshot,
             o.amount_usdt AS amount,
             UPPER(COALESCE(NULLIF(o.currency, ''), 'USDT')) AS currency,
             o.chain,
@@ -1886,6 +1909,7 @@ _ADMIN_ORDERS_CTE = """
             'stripe' AS payment_method,
             o.user_id,
             o.plan,
+            o.purchase_snapshot,
             o.amount_usd AS amount,
             UPPER(COALESCE(NULLIF(o.currency, ''), 'USD')) AS currency,
             ''::TEXT AS chain,
@@ -1940,6 +1964,8 @@ _ADMIN_PLAN_TABLE = "qd_billing_plans"
 @admin_required
 def get_admin_orders():
     """Return one paginated admin view for USDT, USDC and Stripe orders."""
+    from app.services.usdt_payment.fulfillment import MISSING_MANUAL_FULFILLMENT_SQL, admin_product_fields
+
     try:
         page = max(1, request.args.get('page', 1, type=int))
         page_size = min(100, max(1, request.args.get('page_size', 20, type=int)))
@@ -1975,6 +2001,8 @@ def get_admin_orders():
                     u.username,
                     u.nickname,
                     u.email AS user_email,
+                    p.product_type AS catalog_product_type,
+                    {MISSING_MANUAL_FULFILLMENT_SQL} AS missing_manual_fulfillment,
                     COALESCE(NULLIF(p.name, ''), o.plan) AS plan_name
                 {joined_source}
                 {where_sql}
@@ -2027,6 +2055,7 @@ def get_admin_orders():
                 'user_email': row.get('user_email') or '',
                 'plan': row.get('plan') or '',
                 'plan_name': row.get('plan_name') or row.get('plan') or '',
+                **admin_product_fields(row),
                 'amount': float(row.get('amount') or 0),
                 'currency': row.get('currency') or '',
                 'chain': row.get('chain') or '',
@@ -2080,164 +2109,42 @@ def get_admin_orders():
 @login_required
 @admin_required
 def manual_confirm_order(order_id: int):
+    """Manually confirm a USDT or USDC payment and fulfill the purchased product.
+
+    Admins supply tx_hash and an optional note. The server grants credits or
+    membership from the order snapshot. A previously confirmed manual top-up
+    without a fulfillment receipt can be retried with its original transaction.
     """
-    Admin-only "rescue" lever for USDT orders.
+    from app.services.billing_service import BillingError, get_billing_service
+    from app.services.usdt_payment.fulfillment import confirm_manually
 
-    Use case: the buyer paid the correct amount to the correct receiving
-    address, but the on-chain reconciler missed the transaction (RPC
-    outage, exotic wallet, chain-specific edge case, off-chain mistake
-    where the customer used a slightly different amount than the order
-    suffix demanded, etc.). Without this endpoint the admin's only option
-    is to ``UPDATE qd_usdt_orders ...`` by hand and then somehow trigger
-    ``purchase_membership``; this surface does both atomically and leaves
-    an audit trail.
-
-    Body:
-        {
-            "tx_hash": "<on-chain tx hash>",     # required
-            "note":    "<free-form audit note>"  # optional
-        }
-
-    Behavior:
-        - Flips the order to 'confirmed'.
-        - Stamps tx_hash + paid_at (if empty) + confirmed_at + admin_note
-          + manual_confirmed_by + matched_via='manual_admin'.
-        - Calls ``purchase_membership`` exactly once per order (idempotent
-          on re-submit; already-confirmed orders only refresh the audit
-          fields, no double-grant).
-        - Refuses ``status='cancelled'`` orders so the admin doesn't
-          accidentally resurrect a deliberately-cancelled refund.
-    """
     try:
-        admin_user_id = getattr(g, 'user_id', None)
         body = request.get_json(silent=True) or {}
-        tx_hash = (body.get('tx_hash') or '').strip()
-        note = (body.get('note') or '').strip()
-
+        if not isinstance(body, dict) or not isinstance(body.get('tx_hash'), str):
+            return jsonify({'code': 0, 'msg': 'missing_tx_hash', 'data': None}), 400
+        tx_hash = body['tx_hash'].strip()
+        note = body.get('note') or ''
         if not tx_hash:
             return jsonify({'code': 0, 'msg': 'missing_tx_hash', 'data': None}), 400
         if len(tx_hash) > 120:
             return jsonify({'code': 0, 'msg': 'tx_hash_too_long', 'data': None}), 400
-        if len(note) > 1000:
+        if not isinstance(note, str) or len(note.strip()) > 1000:
             return jsonify({'code': 0, 'msg': 'note_too_long', 'data': None}), 400
 
-        from app.services.billing_service import get_billing_service
         billing = get_billing_service()
         if not billing.is_billing_enabled():
             return jsonify({'code': 0, 'msg': 'billing_disabled', 'data': None}), 403
 
         _ensure_usdt_admin_columns()
-
-        # Load order in a short read txn (don't hold a lock across the
-        # billing call below; purchase_membership opens its own conn).
-        with get_db_connection() as db:
-            cur = db.cursor()
-            cur.execute(
-                """
-                SELECT id, user_id, plan, status, chain
-                FROM qd_usdt_orders WHERE id = ?
-                """,
-                (order_id,),
-            )
-            order = cur.fetchone()
-            cur.close()
-
-        if not order:
-            return jsonify({'code': 0, 'msg': 'order_not_found', 'data': None}), 404
-
-        current_status = (order.get('status') or '').lower()
-        user_id = order.get('user_id')
-        plan = order.get('plan')
-
-        if current_status == 'cancelled':
-            # Cancelled orders are deliberately retired; surfacing this
-            # as an error forces the admin to recreate the order instead
-            # of silently rescuing a refunded one.
-            return jsonify({
-                'code': 0,
-                'msg': 'order_cancelled',
-                'data': {'order_id': order_id, 'status': current_status},
-            }), 400
-
-        already_confirmed = current_status == 'confirmed'
-
-        # Stamp confirmation + audit fields. COALESCE on paid_at /
-        # confirmed_at means re-running this for amendments (e.g. fix a
-        # typo in the tx hash) preserves the original timestamps.
-        with get_db_connection() as db:
-            cur = db.cursor()
-            cur.execute(
-                """
-                UPDATE qd_usdt_orders
-                SET status = 'confirmed',
-                    tx_hash = ?,
-                    paid_at = COALESCE(paid_at, NOW()),
-                    confirmed_at = COALESCE(confirmed_at, NOW()),
-                    admin_note = ?,
-                    manual_confirmed_by = ?,
-                    matched_via = 'manual_admin',
-                    updated_at = NOW()
-                WHERE id = ?
-                """,
-                (tx_hash, note or None, admin_user_id, order_id),
-            )
-            db.commit()
-            cur.close()
-
-        # Grant membership only when transitioning into 'confirmed' for
-        # the first time; re-submits (already confirmed) should only
-        # update the audit fields above, never grant another membership.
-        billing_msg = ''
-        if not already_confirmed:
-            try:
-                ok, billing_msg, _ = billing.purchase_membership(
-                    int(user_id),
-                    str(plan),
-                    record_membership_order=False,
-                    fulfillment_ref=f"manual_usdt:{order_id}:by_{admin_user_id}",
-                )
-                logger.info(
-                    "[ManualConfirm] order=%s user=%s plan=%s admin=%s ok=%s msg=%s",
-                    order_id, user_id, plan, admin_user_id, ok, billing_msg,
-                )
-                if not ok:
-                    # Order row is already 'confirmed' at this point;
-                    # surface the billing error so the admin knows to
-                    # retry / dig in. We deliberately don't roll back the
-                    # status because the on-chain payment IS real.
-                    return jsonify({
-                        'code': 0,
-                        'msg': f'order_confirmed_but_billing_failed:{billing_msg}',
-                        'data': {'order_id': order_id, 'billing_error': billing_msg},
-                    }), 500
-            except Exception as exc:
-                logger.error(
-                    "[ManualConfirm] billing exception order=%s err=%s",
-                    order_id, exc, exc_info=True,
-                )
-                return jsonify({
-                    'code': 0,
-                    'msg': f'order_confirmed_but_billing_exception:{exc}',
-                    'data': {'order_id': order_id},
-                }), 500
-
-        return jsonify({
-            'code': 1,
-            'msg': 'success',
-            'data': {
-                'order_id': order_id,
-                'user_id': user_id,
-                'plan': plan,
-                'status': 'confirmed',
-                'tx_hash': tx_hash,
-                'admin_note': note,
-                'manual_confirmed_by': admin_user_id,
-                'already_confirmed': already_confirmed,
-            },
-        })
-    except Exception as e:
-        logger.error(f"manual_confirm_order failed: {e}", exc_info=True)
-        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+        result = confirm_manually(billing, order_id, g.user_id, tx_hash, note.strip())
+        logger.info("[ManualConfirm] order=%s user=%s plan=%s admin=%s already_confirmed=%s",
+                    order_id, result['user_id'], result['plan'], g.user_id, result['already_confirmed'])
+        return jsonify({'code': 1, 'msg': 'success', 'data': result})
+    except BillingError as exc:
+        return jsonify({'code': 0, 'msg': exc.code, 'data': exc.details or None}), exc.status
+    except Exception:
+        logger.exception("Manual confirmation failed for order=%s", order_id)
+        return jsonify({'code': 0, 'msg': 'order_fulfillment_failed', 'data': None}), 500
 
 
 # ==================== Admin AI Analysis Stats ====================

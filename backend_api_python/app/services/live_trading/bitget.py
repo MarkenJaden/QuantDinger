@@ -20,9 +20,10 @@ from urllib.parse import urlencode
 from app.services.live_trading.base import BaseRestClient, LiveOrderResult, LiveTradingError
 from app.services.live_trading.ws_order_transport import submit_bitget_order
 from app.utils.numeric_precision import floor_decimal_to_step, format_decimal
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 
 logger = logging.getLogger(__name__)
-from app.services.live_trading.symbols import to_bitget_um_symbol
+from app.services.live_trading.symbols import ticker_for_symbol, to_bitget_um_symbol
 
 
 def _settlement_currency(symbol: str, product_type: str) -> str:
@@ -364,9 +365,8 @@ class BitgetMixClient(BaseRestClient):
         except Exception:
             return {}
         data = raw.get("data") if isinstance(raw, dict) else None
-        if isinstance(data, list) and data:
-            data = data[0]
-        if not isinstance(data, dict):
+        data = ticker_for_symbol(data, sym)
+        if not data:
             return {}
         try:
             last = float(
@@ -382,7 +382,7 @@ class BitgetMixClient(BaseRestClient):
             last = 0.0
         if last <= 0:
             return {}
-        return {"last": last, "price": last, "close": last}
+        return dict(data, last=last, price=last, close=last)
 
     def get_account_pos_mode(
         self,
@@ -703,7 +703,8 @@ class BitgetMixClient(BaseRestClient):
             return resp
         data = resp.get("data")
         rows = data.get("list") if isinstance(data, dict) else data
-        rows = rows if isinstance(rows, list) else []
+        if not isinstance(rows, list):
+            raise LiveTradingError("positionOwnership.snapshotUnavailable")
         want = (symbol or "").strip()
         if want:
             sym_key = to_bitget_um_symbol(want).upper()
@@ -791,11 +792,6 @@ class BitgetMixClient(BaseRestClient):
 
         cache_key = f"{pt}:{sym}:{mc}:{mm}:{hs}:{lv}"
         now = time.time()
-        cached = self._lev_cache.get(cache_key)
-        if cached:
-            ts, ok = cached
-            if ok and (now - float(ts or 0.0)) <= float(self._lev_cache_ttl_sec or 60.0):
-                return True
 
         body: Dict[str, Any] = {
             "symbol": sym,
@@ -1189,6 +1185,8 @@ class BitgetMixClient(BaseRestClient):
                         "detail": last_detail,
                         "fills": last_fills,
                     }
+            except ExchangeRateLimitError:
+                timed_out = True
             except Exception:
                 pass
 

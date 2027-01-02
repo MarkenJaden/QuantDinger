@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 import threading
+import time
+from dataclasses import dataclass
 
 from app.services.strategy_command_repository import StrategyCommandRepository
 from app.services.strategy_v2.sandbox import live_sandbox_timeout_seconds
+from app.services.strategy_runtime.cooldown import exchange_cooldown_seconds
 from app.services.trading_executor import TradingExecutor
 from app.utils.logger import get_logger
 from app.utils.strategy_runtime_logs import append_strategy_log
@@ -14,6 +17,14 @@ from app.workers.lease_heartbeat import LeaseHeartbeat
 
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _StartFailure:
+    epoch: int
+    detail: str
+    reported_at: float
+    retry_at: float
 
 
 class DistributedRuntimeHost:
@@ -36,7 +47,7 @@ class DistributedRuntimeHost:
         self._lost_strategies: set[int] = set()
         self._owned_strategies: set[int] = set()
         self._owned_epochs: dict[int, int] = {}
-        self._start_failures: dict[int, str] = {}
+        self._start_failures: dict[int, _StartFailure] = {}
         self._lease_heartbeat = LeaseHeartbeat(
             self.owner_id,
             self.lease_seconds,
@@ -53,13 +64,30 @@ class DistributedRuntimeHost:
             timeout=max(live_sandbox_timeout_seconds() + 30.0, float(timeout)),
         )
 
+    def prepare_for_dispatch(self, strategy_id, event, *, timeout):
+        if self.prepare(strategy_id, event, timeout=timeout):
+            return "ready"
+        request = self.repository.runtime_request(strategy_id)
+        if request.get("status") != "running":
+            return "inactive"
+        if float(request.get("retry_after_seconds") or 0) > 0:
+            return "deferred"
+        return False
+
     def prepare(self, strategy_id: int, _event=None, *, timeout: float = 60.0) -> bool:
         """Create the requested generation without submitting a bar callback."""
         strategy_id = int(strategy_id)
         request = self.repository.runtime_request(strategy_id)
         if request.get("status") != "running":
+            with self._lock:
+                self._start_failures.pop(strategy_id, None)
             return False
         epoch = int(request.get("desired_runtime_epoch") or 1)
+        if float(request.get("retry_after_seconds") or 0) > 0 and not (
+            request.get("ready") and self.executor.is_running(strategy_id)
+            and self._owned_epochs.get(strategy_id) == epoch and self._runtime_valid(strategy_id)
+        ):
+            return False
         startup_timeout = live_sandbox_timeout_seconds() + 30.0
         if self.executor.is_running(strategy_id) and (
             self._owned_epochs.get(strategy_id) != epoch or not self._runtime_valid(strategy_id)
@@ -71,6 +99,9 @@ class DistributedRuntimeHost:
         with self._lock:
             self._release_dead_runtime(strategy_id)
             if not self.executor.is_running(strategy_id):
+                failure = self._start_failures.get(strategy_id)
+                if failure and failure.epoch == epoch and time.monotonic() < failure.retry_at:
+                    return False
                 token = self.repository.acquire_strategy_lease(
                     strategy_id=strategy_id,
                     owner_id=self.owner_id,
@@ -87,8 +118,10 @@ class DistributedRuntimeHost:
                         getattr(self.executor, "_last_start_failure", "")
                         or "strategyRuntime.startFailed"
                     )
-                    self._record_start_failure(strategy_id, detail)
-                    self._release_runtime(strategy_id)
+                    try:
+                        self._record_start_failure(strategy_id, epoch, detail, request, token)
+                    finally:
+                        self._release_runtime(strategy_id)
                     return False
                 started = True
         if started:
@@ -97,12 +130,12 @@ class DistributedRuntimeHost:
                 timeout=startup_timeout,
             )
             if not ready:
-                self._record_start_failure(
-                    strategy_id,
-                    str(hint or "strategyRuntime.startFailed"),
-                )
-                if self.executor.stop_strategy(strategy_id, persist_status=False):
-                    self._release_runtime(strategy_id)
+                try:
+                    self._record_start_failure(strategy_id, epoch, str(hint or "strategyRuntime.startFailed"),
+                                               request, token)
+                finally:
+                    if self.executor.stop_strategy(strategy_id, persist_status=False, cancel_orders=False):
+                        self._release_runtime(strategy_id)
                 return False
         with self._lock:
             self._start_failures.pop(strategy_id, None)
@@ -115,13 +148,32 @@ class DistributedRuntimeHost:
             and request.get("ready")
         )
 
-    def _record_start_failure(self, strategy_id: int, detail: str) -> None:
+    def _record_start_failure(self, strategy_id: int, epoch: int, detail: str, request, token) -> None:
+        defer = getattr(self.repository, "defer_exchange_start", None)
+        if defer and token:
+            failures = min(8, int(request.get("startup_failures") or 0) + 1)
+            throttle = exchange_cooldown_seconds(detail)
+            reason = "marketData.rate_limited" if throttle else "strategyRuntime.startFailed"
+            seconds = max(throttle, min(300, 5 * 2 ** (failures - 1)))
+            if detail in {"strategyV2.credentialRequired", "strategyV2.instrumentVenueRequired"}:
+                reason, seconds = detail, 900
+            defer(strategy_id, epoch=epoch, seconds=seconds, token=token, reason=reason, failures=failures)
         strategy_id = int(strategy_id)
         with self._lock:
-            if self._start_failures.get(strategy_id) == detail:
+            now = time.monotonic()
+            previous = self._start_failures.get(strategy_id)
+            repeated = previous and previous.epoch == epoch and previous.detail == detail
+            report = not repeated or now - previous.reported_at >= 900
+            # Do not spin on unresolved account bindings. An explicit new run bypasses the wait.
+            retry_at = now + 30 if repeated and detail in {
+                "strategyV2.credentialRequired", "strategyV2.instrumentVenueRequired",
+            } else 0.0
+            self._start_failures[strategy_id] = _StartFailure(
+                epoch, detail, now if report else previous.reported_at, retry_at,
+            )
+            if not report:
                 return
-            self._start_failures[strategy_id] = detail
-        append_strategy_log(strategy_id, "error", detail)
+        append_strategy_log(strategy_id, "warning" if exchange_cooldown_seconds(detail) else "error", detail)
 
     def reconcile(self, running_strategy_ids: set[int] | None = None) -> None:
         local_ids = set(self.local_strategy_ids())
@@ -129,6 +181,10 @@ class DistributedRuntimeHost:
         desired = local_ids if running_strategy_ids is None else {
             int(strategy_id) for strategy_id in running_strategy_ids
         }
+        if running_strategy_ids is not None:
+            with self._lock:
+                for strategy_id in self._start_failures.keys() - desired:
+                    self._start_failures.pop(strategy_id)
         for strategy_id in sorted(local_ids):
             request = requests.get(strategy_id, {})
             if (

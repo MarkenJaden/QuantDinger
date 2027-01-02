@@ -23,6 +23,20 @@ def record_worker_heartbeat() -> None:
     )
 
 
+@celery_app.task(name="quantdinger.tasks.refresh_market_holidays", soft_time_limit=45, time_limit=60)
+def refresh_market_holidays() -> dict:
+    from app.services.shanghai_calendar import refresh_sse_holidays
+
+    return refresh_sse_holidays()
+
+
+@celery_app.task(name="quantdinger.tasks.storage_maintenance")
+def storage_maintenance() -> dict:
+    from app.services.storage_maintenance import maintain_storage
+
+    return maintain_storage()
+
+
 @celery_app.task(name="quantdinger.tasks.cleanup_runtime_metadata")
 def cleanup_runtime_metadata() -> dict:
     from app.services.strategy_command_repository import StrategyCommandRepository

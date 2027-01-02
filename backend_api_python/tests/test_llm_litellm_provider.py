@@ -2,6 +2,15 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def empty_ai_catalog(monkeypatch):
+    from app.services import ai_token_catalog
+    from app.services import ai_token_meter
+    monkeypatch.setattr(ai_token_meter, 'runtime_catalog', lambda: None)
+    monkeypatch.setattr(ai_token_catalog, 'load_catalog', lambda: {'channels': [], 'selected_channel': ''})
+
 import requests
 
 from app.utils.redaction import redact_secrets
@@ -81,11 +90,11 @@ def test_atlascloud_openai_compatible_call_skips_response_format(monkeypatch):
         def json(self):
             return {"choices": [{"message": {"content": "{\"ok\": true}"}}]}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(self, url, headers, json, timeout, stream=False):
         captured.update({"url": url, "headers": headers, "json": json, "timeout": timeout})
         return FakeResponse()
 
-    monkeypatch.setattr("app.services.llm.requests.post", fake_post)
+    monkeypatch.setattr("app.services.llm.requests.Session.post", fake_post)
     service = LLMService(provider="atlascloud")
     monkeypatch.setattr(service, "get_max_tokens", lambda: 16384)
 
@@ -107,7 +116,8 @@ def test_atlascloud_openai_compatible_call_skips_response_format(monkeypatch):
     assert "response_format" not in captured["json"]
 
 
-def test_google_gemini_uses_uniform_max_tokens(monkeypatch):
+@pytest.mark.parametrize('use_json_mode', [False, True])
+def test_google_gemini_uses_uniform_max_tokens(monkeypatch, use_json_mode):
     captured = {}
 
     class FakeResponse:
@@ -117,7 +127,10 @@ def test_google_gemini_uses_uniform_max_tokens(monkeypatch):
         def json(self):
             return {
                 "candidates": [
-                    {"content": {"parts": [{"text": "{\"ok\": true}"}]}}
+                    {"content": {"parts": [
+                        {"text": "Internal thought", "thought": True},
+                        {"text": "{\"ok\": "}, {"text": "true}"},
+                    ]}}
                 ]
             }
 
@@ -132,15 +145,20 @@ def test_google_gemini_uses_uniform_max_tokens(monkeypatch):
 
     out = service._call_google_gemini(
         [{"role": "user", "content": "hello"}],
-        "gemini-1.5-flash",
+        "models/gemini-3.5-flash-lite",
         0.7,
         "google-key",
         "https://generativelanguage.googleapis.com/v1beta",
         30,
+        use_json_mode=use_json_mode,
     )
 
     assert out == "{\"ok\": true}"
-    assert captured["json_payload"]["generationConfig"]["maxOutputTokens"] == 16384
+    assert captured['url'].endswith('/models/gemini-3.5-flash-lite:generateContent')
+    config = captured['json_payload']['generationConfig']
+    assert config['maxOutputTokens'] == 16384
+    assert 'temperature' not in config
+    assert config.get('responseMimeType') == ('application/json' if use_json_mode else None)
 
 
 @pytest.mark.parametrize(
@@ -219,7 +237,7 @@ def test_openai_compatible_stream_uses_uniform_max_tokens(monkeypatch):
     )
 
     assert chunks == []
-    assert captured["json_payload"]["max_tokens"] == 16384
+    assert captured["json_payload"]["max_completion_tokens"] == 16384
 
 
 def test_openai_compatible_stream_rejects_provider_error_frame(monkeypatch):
@@ -676,7 +694,8 @@ def test_litellm_sdk_error_is_wrapped(monkeypatch):
     assert exc_info.value.retryable is True
 
 
-def test_litellm_response_content(monkeypatch):
+@pytest.mark.parametrize("wrap_up", [False, True])
+def test_litellm_response_content(monkeypatch, wrap_up):
     captured = {}
 
     class FakeLiteLLM:
@@ -688,6 +707,7 @@ def test_litellm_response_content(monkeypatch):
             )
 
     monkeypatch.setitem(sys.modules, "litellm", FakeLiteLLM)
+    monkeypatch.setattr("app.services.llm.is_agent_wrap_up_call", lambda: wrap_up)
     service = LLMService(provider="litellm")
     monkeypatch.setattr(service, "get_max_tokens", lambda: 16384)
 
@@ -703,6 +723,9 @@ def test_litellm_response_content(monkeypatch):
 
     assert out == "hello"
     assert captured["max_tokens"] == 16384
+    assert "temperature" not in captured
+    for key in ("num_retries", "max_retries"):
+        assert captured.get(key) == (0 if wrap_up else None)
 
 
 def test_google_gemini_sends_api_key_in_header_not_url(monkeypatch):
@@ -871,11 +894,11 @@ def test_test_connection_uses_authenticated_endpoint_for_openrouter(monkeypatch)
     monkeypatch.setattr(service, "get_api_key", lambda provider=None: "openrouter-key")
     monkeypatch.setattr(service, "get_base_url", lambda provider=None: "https://openrouter.ai/api/v1")
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(self, url, headers=None, timeout=None):
         captured.update({"url": url, "headers": headers, "timeout": timeout})
         return _FakeHttpGetResponse(200, {"data": {}})
 
-    monkeypatch.setattr("app.services.llm.requests.get", fake_get)
+    monkeypatch.setattr("app.services.llm.requests.Session.get", fake_get)
 
     ok, detail = service.test_connection()
 
@@ -891,7 +914,7 @@ def test_test_connection_flags_openrouter_provisioning_key(monkeypatch):
     monkeypatch.setattr(service, "get_api_key", lambda provider=None: "provisioning-key")
     monkeypatch.setattr(service, "get_base_url", lambda provider=None: "https://openrouter.ai/api/v1")
     monkeypatch.setattr(
-        "app.services.llm.requests.get",
+        "app.services.llm.requests.Session.get",
         lambda *args, **kwargs: _FakeHttpGetResponse(200, {"data": {"is_provisioning_key": True}}),
     )
 
@@ -908,7 +931,7 @@ def test_test_connection_reports_http_failure(monkeypatch):
     monkeypatch.setattr(service, "get_api_key", lambda provider=None: secret)
     monkeypatch.setattr(service, "get_base_url", lambda provider=None: "https://openrouter.ai/api/v1")
     monkeypatch.setattr(
-        "app.services.llm.requests.get",
+        "app.services.llm.requests.Session.get",
         lambda *args, **kwargs: _FakeHttpGetResponse(
             401,
             None,
@@ -934,11 +957,11 @@ def test_test_connection_never_puts_google_key_in_url(monkeypatch):
         lambda provider=None: "https://generativelanguage.googleapis.com/v1beta",
     )
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(self, url, headers=None, timeout=None):
         captured.update({"url": url, "headers": headers})
         return _FakeHttpGetResponse(200, {})
 
-    monkeypatch.setattr("app.services.llm.requests.get", fake_get)
+    monkeypatch.setattr("app.services.llm.requests.Session.get", fake_get)
 
     ok, _ = service.test_connection()
 

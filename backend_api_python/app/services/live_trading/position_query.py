@@ -21,7 +21,9 @@ from app.services.live_trading.symbols import (
     to_gate_currency_pair,
     to_okx_swap_inst_id,
 )
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 
 logger = get_logger(__name__)
 
@@ -131,6 +133,9 @@ def _read_position_snapshot(
     for attempt in range(1, attempts + 1):
         try:
             return fetch()
+        except ExchangeRateLimitError:
+            # The shared guard already waited or supplied a cooldown deadline.
+            raise
         except Exception as exc:
             if not _is_transient_position_snapshot_error(exc):
                 raise
@@ -169,6 +174,9 @@ def symbols_equivalent(a: str, b: str) -> bool:
         return False
     if na == nb:
         return True
+    import re
+    if any(re.fullmatch(r"[A-Z]{1,5}[-./][A-Z]{1,2}", symbol) for symbol in (na, nb)):
+        return False
     return na.replace("/", "") == nb.replace("/", "")
 
 
@@ -178,6 +186,7 @@ from app.services.live_trading.position_row_parse import (
 )
 
 
+@request_priority()
 def query_exchange_position_size(
     *,
     client: Any,
@@ -186,6 +195,7 @@ def query_exchange_position_size(
     market_type: str,
     exchange_config: Optional[Dict[str, Any]] = None,
     strict: bool = False,
+    symbol_configuration: Optional[Dict[str, Any]] = None,
 ) -> float:
     """
     Best-effort base-asset position size on the connected exchange for ``pos_side``.
@@ -229,7 +239,11 @@ def query_exchange_position_size(
 
     # Spot ownership is the complete base inventory.  Sell sizing has a
     # separate free/available clamp because locked balances are still owned.
-    if mt == "spot":
+    from app.services.openapi_brokers import TigerClient, WebullClient, ForthrightClient
+    from app.services.alpaca_trading import AlpacaClient
+    from app.services.ibkr_trading import IBKRClient
+    is_broker = isinstance(client, (TigerClient, WebullClient, ForthrightClient, AlpacaClient, IBKRClient))
+    if mt == "spot" and not is_broker:
         if side != "long":
             return 0.0
         try:
@@ -311,9 +325,9 @@ def query_exchange_position_size(
         return 0.0
 
     if isinstance(client, BinanceFuturesClient):
-        norm_sym = sym.replace("/", "").replace("-", "").upper()
+        norm_sym = sym.split(":", 1)[0].replace("/", "").replace("-", "").upper()
         pos_list = _read_position_snapshot(
-            client.get_positions,
+            client.get_positions if symbol_configuration is None else lambda: client.get_positions(symbol=sym),
             client=client,
             exchange_config=cfg,
             symbol=sym,
@@ -327,6 +341,8 @@ def query_exchange_position_size(
                 continue
             if str(pos.get("symbol") or "").upper() != norm_sym:
                 continue
+            if symbol_configuration is not None and pos.get("marginType") and pos.get("leverage"):
+                symbol_configuration.update(client.configuration_from_position(pos, symbol=sym))
             qty = position_base_qty_for_side(pos, side)
             if qty > 0:
                 return qty
@@ -514,6 +530,7 @@ def resolve_reduce_only_quantity(
     allow_exchange_fallback: bool = False,
     user_id: int = 0,
     credential_id: int = 0,
+    exchange_position_qty: Optional[float] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """
     Choose a safe close/reduce base quantity.
@@ -545,13 +562,21 @@ def resolve_reduce_only_quantity(
             amount = 0.0
             meta["blocked_by"] = "strategy_position_missing"
 
-    exch_size = query_exchange_position_size(
-        client=client,
-        symbol=symbol,
-        pos_side=pos_side,
-        market_type=market_type,
-        exchange_config=exchange_config,
-    )
+    # A caller may supply the fresh, same-order preflight read, never a cached
+    # account mirror. Zero is authoritative and must not trigger another read.
+    if exchange_position_qty is None:
+        exch_size = query_exchange_position_size(
+            client=client,
+            symbol=symbol,
+            pos_side=pos_side,
+            market_type=market_type,
+            exchange_config=exchange_config,
+        )
+    else:
+        exch_size = float(exchange_position_qty)
+        if not math.isfinite(exch_size) or exch_size < 0:
+            raise ValueError("Invalid preflight exchange position quantity")
+        meta["exchange_snapshot_source"] = "order_preflight"
     meta["exchange_size"] = exch_size
 
     if exch_size > 0:

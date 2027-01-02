@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from app.services.ai_copilot_context import merge_session_summary
+from app.services.script_source import AI_INVESTMENT_TEMPLATE
 from app.services.indicator_ai_workspace import (
     RECENT_MESSAGE_LIMIT,
     WORKSPACE_MESSAGE_LIMIT,
@@ -19,7 +20,6 @@ from app.services.indicator_ai_workspace import (
     _latest_candidate,
     _load_messages,
     _row,
-    classify_indicator_ai_intent,
     code_hash,
     ensure_tables,
 )
@@ -36,10 +36,6 @@ def normalize_asset_type(value: Any) -> str:
     if normalized not in SUPPORTED_ASSET_TYPES:
         raise ValueError("strategy.invalidAssetType")
     return normalized
-
-
-def classify_strategy_ai_intent(prompt: str, requested_mode: str = "auto") -> str:
-    return classify_indicator_ai_intent(prompt, requested_mode)
 
 
 def _metadata_dict(value: Any) -> dict:
@@ -59,9 +55,9 @@ def _owned_source(cur, user_id: int, source_id: int, asset_type: str | None = No
         """
         SELECT id, user_id, name, description, code, asset_type, metadata
         FROM qd_script_sources
-        WHERE id = ? AND user_id = ?
+        WHERE id = ? AND user_id = ? AND template_key IS DISTINCT FROM ?
         """,
-        (int(source_id), int(user_id)),
+        (int(source_id), int(user_id), AI_INVESTMENT_TEMPLATE),
     )
     source = _row(cur.fetchone())
     if not source:
@@ -209,6 +205,8 @@ def complete_strategy_discussion_turn(*, user_id: int, workspace: dict, answer: 
     source = workspace["source"]
     clean_answer = str(answer or "").strip()[:24000]
     metadata = {"intent": "discussion", "creates_candidate": False}
+    from app.services.ai_token_meter import current_receipt
+    metadata['ai_usage'] = current_receipt()
     with get_db_connection() as db:
         cur = db.cursor()
         ensure_tables(cur)
@@ -261,6 +259,8 @@ def complete_strategy_candidate_turn(
     }
     if assistant_message_key:
         summary["message_key"] = str(assistant_message_key)[:120]
+    from app.services.ai_token_meter import current_receipt
+    summary['ai_usage'] = current_receipt()
     with get_db_connection() as db:
         cur = db.cursor()
         ensure_tables(cur)
